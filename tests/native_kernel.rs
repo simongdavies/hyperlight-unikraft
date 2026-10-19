@@ -7,10 +7,11 @@
 //! kernel other than the embedded elfloader.
 //!
 //! The fixture kernel is built reproducibly with `just build-native-kernel`
-//! (and checked by `just verify-native-kernel` in CI) against mini's cleanup
-//! Unikraft, which needs the platform fix `select LIBPOSIX_ENVIRON` in
-//! `plat/hyperlight/Config.uk` (dispatch.c calls putenv/setenv, which a
-//! non-elfloader build wouldn't otherwise pull in).  See the fixture README.
+//! (and checked by `just verify-native-kernel` in CI) against the pinned
+//! `kernel/unikraft` (`plat-hyperlight-v2`), which carries the platform fix
+//! `select LIBPOSIX_ENVIRON` in `plat/hyperlight/Config.uk` (dispatch.c calls
+//! putenv/setenv, which a non-elfloader build wouldn't otherwise pull in).
+//! See the fixture README.
 //!
 //! Native apps use a different execution model from the elfloader runtimes:
 //! the workload runs at *boot* (during `init()`/evolve), not on a later
@@ -24,6 +25,9 @@
 //! bogus term-function pointer (`0x1`), which the shutdown term loop called —
 //! the elfloader never hit it because it never returns from `main`.  See the
 //! fixture README.
+
+// The fixture is an x86_64 kernel; an arm64 host cannot run it.
+#![cfg(target_arch = "x86_64")]
 
 use std::path::PathBuf;
 
@@ -40,8 +44,8 @@ fn require_native_kernel() -> PathBuf {
     p
 }
 
-#[test]
-fn native_kernel_boots_and_prints() {
+#[tokio::test]
+async fn native_kernel_boots_and_prints() {
     let kernel = require_native_kernel();
 
     // A bare native kernel: no initrd, no mounts, no networking.
@@ -50,6 +54,9 @@ fn native_kernel_boots_and_prints() {
         .scratch_mb(64)
         .boot()
         .unwrap();
+    // nolibc keeps the program's standard error apart, newlines as written.
+    let stderr = sandbox.drain_stderr();
+    assert_eq!(stderr, "native-kernel-stderr\n");
     let output = sandbox.drain_output();
 
     assert!(
@@ -58,5 +65,5 @@ fn native_kernel_boots_and_prints() {
     );
     // main() returned 0 during boot; the kernel reports it on the way down
     // even without the step model, so join() has nothing left to drive.
-    assert_eq!(sandbox.join().unwrap(), 0);
+    assert_eq!(sandbox.join().await.unwrap(), 0);
 }

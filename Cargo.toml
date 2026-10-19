@@ -1,11 +1,15 @@
 [package]
 name = "hyperlight-unikraft"
-version = "0.14.0"
+version = "0.21.0"
 edition = "2024"
 description = "Run ordinary Linux programs inside Hyperlight micro-VMs using a Unikraft unikernel as the guest kernel — the hluk CLI and library."
 license = "Apache-2.0"
 repository = "https://github.com/hyperlight-dev/hyperlight-unikraft"
 readme = "README.md"
+
+[build-dependencies]
+sha2 = "0.11"
+# build.rs also embeds the `hluk init` templates (templates/) into the binary.
 
 [[bin]]
 name = "hluk"
@@ -13,15 +17,31 @@ path = "src/main.rs"
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:tracing-subscriber", "dep:ctrlc"]
+cli = [
+    "cpio",
+    # The registry and GitHub clients read tar archives too.
+    "dep:tar",
+    "dep:clap",
+    "dep:tracing-subscriber",
+    "dep:toml",
+    "dep:ureq",
+    "dep:flate2",
+    "dep:ctrlc",
+]
 # Also target the Microsoft Hypervisor (Azure Linux / Mariner) on Linux, in
 # addition to the default KVM.  Off by default because enabling mshv3 opts the
 # whole build out of the MADV_DONTNEED fast restore path (see the dependency
 # comment below), so `hluk` on KVM stays fast; turn this on to run on MSHV.
 mshv = ["hyperlight-host/mshv3"]
+# `cpio::from_tar`, building an initrd from a tar without a host `cpio`.
+cpio = ["dep:tar"]
+# The `fuzzing` module the fuzz targets in fuzz/ drive the host functions
+# through; not a stable API.
+fuzzing = []
 
 [dependencies]
-hyperlight-common = "0.17"
+anyhow = "1"
+hyperlight-common = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "4c839511630d5f6a30452d55f7e3d332a7dca7de" }
 thiserror = "2"
 tracing = "0.1"
 base64 = "0.22"
@@ -36,16 +56,26 @@ http-body-util = "0.1"
 tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+tokio = { version = "1.53.3", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net"] }
 tokio-stream = "0.1"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 # Host I/O.  Filesystem: cap-std's `Dir` is the capability that keeps
-# guest paths inside the mount on every host OS.  Networking: the guest
-# speaks POSIX sockets one syscall per host call, and rustix is the safe,
-# cross-platform (Linux, Windows) wrapper over exactly that API.
+# guest paths inside the mount on every host OS. Networking: Tokio handles
+# ordinary async TCP/UDP I/O; rustix supplies POSIX socket setup/options,
+# exact polling and immediate setup I/O on Linux, Windows and macOS.
 cap-std = "4"
+# Setting a file's times beneath a `Dir` (`fs_set_times`), which cap-std
+# leaves to this companion crate.
+cap-fs-ext = "4"
+# Entropy for the guest's CSPRNG (GetRandomBytes); already in the tree
+# through hyperlight-host.
+getrandom = "0.4"
 rustix = { version = "1", features = ["net", "event", "fs"] }
+# Nothing here unpacks archives onto disk, so no xattr support.  0.4.46
+# is the release the PAX size and id handling was checked against.
+tar = { version = "0.4.46", default-features = false, optional = true }
 
 # Optional — CLI only.
 clap = { version = "4", features = ["derive"], optional = true }
@@ -56,6 +86,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 # `kill -TERM` falls through to the default disposition (process dies
 # immediately, exit 128+15) instead of running the drain loop.
 ctrlc = { version = "3", optional = true, features = ["termination"] }
+
+# `hluk init` / `hluk run`: the app manifest is TOML, and the published rootfs
+# is pulled straight from the registry -- an HTTPS client, gzip and tar for
+# the one-layer image -- so a project runs on any host with no Docker.  The
+# sha2 that build.rs already uses checks the layer against its digest.
+toml = { version = "1", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+flate2 = { version = "1", optional = true }
 
 # hyperlight-host's hypervisor backend is chosen at compile time by feature.
 # We keep every backend hyperlight supports reachable, but tune the default:
@@ -69,17 +107,25 @@ ctrlc = { version = "3", optional = true, features = ["termination"] }
 #   Windows — WHP, compiled in unconditionally for the target (no feature).
 #   macOS   — Hypervisor.framework via the default `hvf` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-hyperlight-host = { version = "0.17", default-features = false, features = ["kvm", "build-metadata"] }
+hyperlight-host = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "4c839511630d5f6a30452d55f7e3d332a7dca7de", default-features = false, features = ["kvm", "build-metadata"] }
+rustix = { version = "1", features = ["time"] }
 
 # Non-Linux keeps hyperlight's defaults: HVF (macOS) is on, WHP (Windows) is
 # unconditional, and the Linux-only kvm/mshv3 features are inert here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-hyperlight-host = "0.17"
+hyperlight-host = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "4c839511630d5f6a30452d55f7e3d332a7dca7de" }
 
 [target.'cfg(windows)'.dependencies]
 # Private working set for the bench RSS line (already in the tree via clap).
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# The FlatBuffer decoder's external-value source, mirrored in the tests.
+anyhow = "1"
+tempfile = "3"
+# To read the guest kernel's messages, Hyperlight's guest log, in tests.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# The Postcard codec tests' external byte chunks.
+bytes = "1"
 flatbuffers = "25"
 rcgen = "0.14"

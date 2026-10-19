@@ -2280,6 +2280,10 @@ fn drive_call(app: &mut AppSandbox, name: &str, argument: String, deadline: Inst
     if !app.has_driver() {
         return Err(Error::State("snapshot has no executor driver".into()));
     }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Error::State(error.to_string()))?;
     let mut yielded = app.config.enter(&mut app.sandbox, name, argument)?;
     loop {
         match yielded {
@@ -2291,7 +2295,14 @@ fn drive_call(app: &mut AppSandbox, name: &str, argument: String, deadline: Inst
                 if remaining.is_zero() {
                     return Err(Error::Timeout);
                 }
-                yielded = app.step(remaining.min(Duration::from_millis(10)))?;
+                let stepped = runtime.block_on(tokio::time::timeout(
+                    remaining.min(Duration::from_millis(10)),
+                    app.step(),
+                ));
+                yielded = match stepped {
+                    Ok(result) => result?,
+                    Err(_) => return Err(Error::Timeout),
+                };
             }
         }
     }
