@@ -26,7 +26,7 @@ For a full description of Unikraft's process model and the syscalls available at
 
 ## Cooperative step model
 
-Between host entries the guest is never *running*: when every guest thread is blocked the kernel hands the vCPU back to the host with the time until its next timer, and the host parks (VM halted, in `poll(2)` on the guest's host sockets) until the guest could make progress. An idle guest costs no CPU; a blocking `accept()` or `sleep()` in the guest is served by the host waking it. Named calls (`Exec`) run on the runtime driver's own thread, and a guest whose entry point is a plain program is driven with [`AppSandbox::join`] instead. How the host drives a guest, the kinds of guest, `run`/`submit`/`step`/`join`, snapshots and restore are in [execution.md](execution.md); what a restore does to the clocks and the random source is in [clock.md](clock.md) and [random.md](random.md).
+Between host entries the guest is never *running*: when every guest thread is blocked the kernel hands the vCPU back to the host with the time until its next timer. The host awaits a shared set of host-call, timer and socket-readiness futures until the guest could make progress, with the VM halted. An idle guest costs no CPU; a blocking `accept()` or `sleep()` in the guest is served by the host waking it. Named calls (`Exec`) run on the runtime driver's own thread, and a guest whose entry point is a plain program is driven with `AppSandbox::join().await` instead. How the host drives a guest, the kinds of guest, `run`/`submit`/`step`/`join`, cancellation, snapshots and restore are in [execution.md](execution.md); what a restore does to the clocks and the random source is in [clock.md](clock.md) and [random.md](random.md).
 
 ## Threads
 
@@ -42,15 +42,16 @@ Unikraft supports `vfork()+execve()`, which runtimes use to spawn child processe
 2. **`execve()`** — loads a new ELF binary (must be PIE) into the address space via the elfloader's binfmt handler.  The child gets a new stack and begins executing the new program.
 3. The parent resumes and can read the child's stdout/stderr.
 
+After `execve()` the parent and its children run side by side, on one vCPU, cooperatively: a shell pipeline (`a | b`) works in the images with BusyBox `/bin/sh` (bash, python-shell, agent), and so does `os.popen()` in the Python ones among them (the python image has no `/bin/sh`).
+
 This is evidenced by the `examples/python/subprocess_demo.py` example, which spawns Python child processes for computation, stdin/stdout piping, module execution, and error handling.
 
 ### What does NOT work
 
 - **`os.fork()`** — returns `ENOTSUP`.  `clone()` without `CLONE_VM` is rejected.  This means:
   - `multiprocessing.Process` (uses `fork` start method on Linux)
-  - `os.popen()`
   - Any library that calls `fork()` directly
-- **Parallel children** — `vfork()` suspends the parent, so children run sequentially.
+- **Parallel children before `execve()`** — `vfork()` suspends the parent until the child calls `execve()` or `_exit()`.
 
 ## Examples
 

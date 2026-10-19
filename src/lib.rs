@@ -7,18 +7,26 @@
 //! ```no_run
 //! use hyperlight_unikraft::SandboxBuilder;
 //!
-//! let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
-//!     .scratch_mb(256)
-//!     .boot()?;
-//! sandbox.run("print('hello')")?;
-//! let output = sandbox.drain_output();
-//! assert!(output.contains("hello"));
-//! # Ok::<(), hyperlight_unikraft::Error>(())
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> hyperlight_unikraft::Result<()> {
+//!     let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+//!         .scratch_mb(256)
+//!         .boot()?;
+//!     sandbox.run("print('hello')").await?;
+//!     let output = sandbox.drain_output();
+//!     assert!(output.contains("hello"));
+//!     Ok(())
+//! }
 //! ```
+//!
+//! Driving methods are async and require Tokio's time and I/O drivers.
+//! There is no separate blocking driver. Boot, submission, snapshots and
+//! restore remain synchronous and may enqueue work for the next async step.
 
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Seek, SeekFrom};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,8 +34,9 @@ use std::time::{Duration, Instant};
 pub use hyperlight_host;
 
 use hyperlight_host::{
-    GuestBinary, HyperlightError, MultiUseSandbox, UninitializedSandbox, func::Registerable,
-    sandbox::SandboxConfiguration, sandbox::snapshot::OciTag,
+    HyperlightError, Sandbox, SandboxBuilder as VmBuilder,
+    func::Registerable,
+    sandbox::snapshot::{OciTag, SnapshotOptions},
 };
 
 // Re-export snapshot types so dependents don't need hyperlight-host directly.
@@ -36,22 +45,39 @@ pub use hyperlight_host::{HostFunctions, sandbox::snapshot::Snapshot};
 use tracing::{debug, info};
 
 pub mod actor;
+mod async_batch;
+mod async_calls;
 pub mod broker;
 pub mod broker_adapter;
 pub mod broker_network;
 pub mod broker_runtime;
 pub mod broker_wire;
+mod cgroup;
+#[cfg(feature = "cpio")]
+pub mod cpio;
 pub mod data;
 mod errno;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
+mod hostconsole;
 mod hostfs;
 mod hostnet;
 pub mod logical_broker;
 pub mod net_policy;
+mod profile;
+mod timer;
 pub mod wasi_p3;
 pub mod wasi_preview2;
 pub mod workerd;
 
-pub use net_policy::{AllowList, BlockList, ListenPorts, NetworkPolicy, ResolveError};
+pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
+pub use hostfs::{DirEntry, FileStat, FsBackend, FsFuture, S_IFDIR, S_IFMT, S_IFREG};
+pub use net_policy::{
+    AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
+    ResolveError,
+};
+pub use profile::Profile;
 
 // ── Errors ──────────────────────────────────────────────────────────────
 
@@ -63,6 +89,13 @@ pub use net_policy::{AllowList, BlockList, ListenPorts, NetworkPolicy, ResolveEr
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// This kernel lacks the async transport and restore interruption required
+    /// by user host functions, including synchronous registrations.
+    #[error("the kernel does not support async host calls with restore interruption")]
+    AsyncHostCallsUnsupported,
+    /// A host readiness wait failed.
+    #[error("waiting for guest I/O: {0}")]
+    Wait(#[source] std::io::Error),
     /// The driver reported the call failed, with the status it gave (see
     /// [`Yield::CallFailed`]).  The guest is alive; its output has the
     /// details.
@@ -98,6 +131,10 @@ pub enum Error {
          instead of join)"
     )]
     NothingToJoin,
+    /// A call too large for the transport: a script, inline code, a guest
+    /// command or a call's input of `bytes` bytes, past [`CALL_PAYLOAD_MAX`].
+    #[error("a call of {bytes} bytes is past the {CALL_PAYLOAD_MAX} a guest function call carries")]
+    CallTooLarge { bytes: usize },
     /// The kernel refused the call: nothing is reading `/dev/hlcall`.
     #[error("the guest refused the call: nothing is reading /dev/hlcall")]
     CallRejected,
@@ -105,6 +142,25 @@ pub enum Error {
     /// kernel is not one of ours, or the entry failed.
     #[error("the guest halted without a word: its kernel reported neither a boundary nor an exit")]
     GuestSilent,
+    /// The snapshot in `dir` was saved by a build with another
+    /// [`SNAPSHOT_KEY`]: another kernel, or another host contract.
+    #[error(
+        "the snapshot in {} was saved by hyperlight-unikraft {saved_by}, whose kernel or host \
+         contract differs from this build's, {this}; save it again with this build (`hluk \
+         snapshot save`)",
+        dir.display()
+    )]
+    SnapshotRelease {
+        dir: PathBuf,
+        saved_by: String,
+        this: String,
+    },
+    /// More mounts, or longer entries, than the kernel takes.
+    #[error(
+        "a mount table of {mounts} mounts and {bytes} bytes of entries; the kernel takes at \
+         most {MOUNTS_MAX} mounts and {FSTAB_ENTRIES_MAX} bytes"
+    )]
+    MountTable { mounts: usize, bytes: usize },
     /// A guest mount path the kernel's fstab list would misparse: not
     /// absolute, or containing whitespace, `:` or brackets.
     #[error(
@@ -130,6 +186,15 @@ pub enum Error {
          kernel/initrd/entry/scratch_mb do not apply to from_snapshot"
     )]
     SnapshotSettings,
+    /// A name given to [`SandboxBuilder::host_function`] cannot be one:
+    /// empty (it asks for the list of functions) or with a line break
+    /// (the list has one name per line).
+    #[error("{name:?} cannot name a host function: it must be non-empty and on one line")]
+    HostFunctionName { name: String },
+    /// A call's result was not UTF-8 text; [`AppSandbox::take_result`]
+    /// hands it over as bytes.
+    #[error("the call's result is not UTF-8 text")]
+    ResultNotText,
     /// The script of an [`Exec::File`] could not be read.
     #[error("failed to read script {}: {source}", path.display())]
     Script {
@@ -154,10 +219,129 @@ pub enum Error {
 /// The result of a sandbox operation.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// A function the embedder offers the guest (see
+/// [`SandboxBuilder::host_function`]): its argument text in, its result
+/// text out, or an error message the guest raises as its own error.  The
+/// drivers speak JSON on both sides; the library passes the text through.
+pub type HostFunction =
+    Arc<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static>;
+
+fn closure_handler<F, Fut>(function: F) -> async_calls::Handler
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
+{
+    Arc::new(move |args| Box::pin(function(args)))
+}
+
+/// The host functions a sandbox offers, by name.
+#[derive(Clone)]
+enum RegisteredHostFunction {
+    Sync(HostFunction),
+    Async(async_calls::Handler),
+}
+
+type HostFunctionTable = Arc<std::collections::BTreeMap<String, RegisteredHostFunction>>;
+
+/// The function [`SandboxBuilder::on_interrupt_handle`] stores.  The mutex
+/// keeps the builder `Sync` without asking that of the function, which is
+/// only ever taken out whole by `boot`; it is never locked.
+type InterruptHandleHook =
+    Mutex<Box<dyn FnOnce(Arc<dyn hyperlight_host::hypervisor::InterruptHandle>) + Send + 'static>>;
+
+/// What `HostCall` answers: a tag byte, then the result or the error
+/// message.  The drivers read it back (`hl_driver.h`'s `hl_host_call`).
+const HOST_CALL_OK: u8 = 0;
+const HOST_CALL_ERR: u8 = 1;
+
+/// Run the host function `name` for the guest and encode its reply.  The
+/// empty name, which no function can have, lists the registered names one
+/// per line: how a driver learns what to offer before anything is called
+/// (the quickjs driver builds its `host:` modules from it).
+fn dispatch_host_call(
+    table: &HostFunctionTable,
+    inbox: &Mutex<async_calls::Inbox>,
+    name: &str,
+    args: &[u8],
+) -> Vec<u8> {
+    // The name is the guest's: quoted in an error, it is cut short, so a
+    // long one cannot push the reply past what the guest can take.
+    let shown = || name.chars().take(128).collect::<String>();
+    let reply = if name.is_empty() {
+        Ok(table
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    } else {
+        match (table.get(name), std::str::from_utf8(args)) {
+            (Some(function), Ok(args)) => {
+                let function = function.clone();
+                let handler = closure_handler(move |args: String| {
+                    let function = function.clone();
+                    async move {
+                        match function {
+                            RegisteredHostFunction::Sync(f) => f(&args),
+                            RegisteredHostFunction::Async(f) => f(args).await,
+                        }
+                    }
+                });
+                match inbox
+                    .lock()
+                    .unwrap()
+                    .submit(name.into(), args.into(), handler)
+                {
+                    Ok(id) => {
+                        return async_calls::pending_reply(id);
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            (Some(_), Err(_)) => Err(format!("{}: the arguments are not UTF-8 text", shown())),
+            (None, _) => Err(format!("no host function {:?}", shown())),
+        }
+    };
+    encode_host_reply(name, reply)
+}
+
+fn encode_host_reply(name: &str, reply: std::result::Result<String, String>) -> Vec<u8> {
+    let shown = || name.chars().take(128).collect::<String>();
+    let (tag, text) = match reply {
+        Ok(text) => (HOST_CALL_OK, text),
+        Err(message) => (HOST_CALL_ERR, message),
+    };
+    // A reply the guest's buffer cannot take would be refused by the
+    // kernel, and the call fail with nothing to say why; it becomes an
+    // error the guest can report instead.
+    let (tag, text) = if text.len() + 1 > HOST_CALL_MAX {
+        (
+            HOST_CALL_ERR,
+            format!(
+                "{}: a {}-byte result exceeds the {HOST_CALL_MAX}-byte host call limit",
+                shown(),
+                text.len()
+            ),
+        )
+    } else {
+        (tag, text)
+    };
+    let mut out = Vec::with_capacity(text.len() + 1);
+    out.push(tag);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
 // ── Constants ───────────────────────────────────────────────────────────
 
-/// Embedded Unikraft app-elfloader kernel binary.
+/// Embedded Unikraft app-elfloader kernel binary, built for the host's
+/// architecture: a guest runs on the host CPU.
+#[cfg(target_arch = "x86_64")]
 static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-x86_64");
+#[cfg(target_arch = "aarch64")]
+static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-arm64");
+
+/// Most bytes one GetRandomBytes answers: far more than a CSPRNG seed.
+const RANDOM_BYTES_MAX: u64 = 4096;
 
 /// Workerd kernel that loads a trusted static PIE directly from the mapped
 /// initrd, avoiding the CPIO-to-RAMFS executor copy.
@@ -167,62 +351,430 @@ static WORKERD_KERNEL: &[u8] = include_bytes!("../kernel/workerd_hyperlight-x86_
 ///
 /// Past the x86 LAPIC MMIO page (0xFEE0_0000) to avoid collisions
 /// with KVM's in-kernel IRQCHIP reservation.
+#[cfg(target_arch = "x86_64")]
 const INITRD_MAP_BASE: u64 = 0xFEF0_0000;
 
-/// Default scratch memory budget in MiB.
+/// GPA where the initrd is mapped via `map_file_cow`.
 ///
-/// The frame allocator gets 75% of this; the rest covers CoW faults
-/// and boot overhead.  Override with `--scratch-mb` for large rootfs
-/// images (e.g. Node's 100 MiB binary needs ~512 MiB).
+/// At 4 GiB, above the guest physical ranges hyperlight-host gives WHP's
+/// emulated GIC (`hyperlight_common::layout`: the distributor sits at
+/// 0xFFFF_0000, so an initrd mapped just below 4 GiB reads GIC registers
+/// past its first ~17 MiB).  Aligned for HVF's 16 KiB pages, and far
+/// below the scratch region at the top of the 36-bit guest physical space.
+#[cfg(target_arch = "aarch64")]
+const INITRD_MAP_BASE: u64 = 0x1_0000_0000;
+
+// Clear of WHP's GIC: the ITS translator and distributor take 64 KiB
+// each, the one vCPU's redistributor 128 KiB.
+#[cfg(target_arch = "aarch64")]
+const _: () = {
+    use hyperlight_common::layout::{
+        WHP_GICD_BASE_GPA, WHP_GICR_BASE_GPA, WHP_GITS_TRANSLATOR_BASE_GPA,
+    };
+    assert!(INITRD_MAP_BASE >= WHP_GITS_TRANSLATOR_BASE_GPA + 0x1_0000);
+    assert!(INITRD_MAP_BASE >= WHP_GICR_BASE_GPA + 0x2_0000);
+    assert!(INITRD_MAP_BASE >= WHP_GICD_BASE_GPA + 0x1_0000);
+};
+
+/// Scratch memory in MiB for a guest with no initrd to size from (a
+/// native kernel), and the fallback when the initrd cannot be read.  A
+/// guest booted from an initrd is sized by [`default_scratch_mb`].
+///
+/// The frame allocator gets 75% of the scratch; the rest covers CoW
+/// faults and boot overhead.
 pub const DEFAULT_SCRATCH_MB: usize = 256;
 
-/// Largest payload of one host call, in either direction.
-///
-/// The host decides this alone: it sizes the PEB I/O stacks
-/// ([`IO_STACK_SIZE`]) and the guest sizes every transfer buffer from
-/// the stack sizes it reads back out of the PEB
-/// (`hl_hcall_max_payload()` in `plat/hyperlight/hcall.c`: the smaller
-/// stack less a 4 KiB reserve for the FlatBuffer framing).  So a guest
-/// never asks for, or sends, more than this, and the host functions
-/// here only cap what they hand back (`net_recvfrom`) as a courtesy to
-/// a guest that asks for more.
-pub(crate) const HOST_CALL_MAX: usize = 64 * 1024;
+/// Guest memory per runtime image, in MiB: the sizes the repository's
+/// tests and benchmarks run each published image with (the justfile's
+/// `scratch_*`).  A rootfs is unpacked into this memory, so an image that
+/// has grown past what these leave free needs more, and `hluk` says so.
+pub const RUNTIME_SCRATCH_MB: &[(&str, usize)] = &[
+    ("c", 64),
+    ("rust", 64),
+    ("quickjs", 64),
+    ("go", 128),
+    ("php", 128),
+    ("bash", 256),
+    ("python", 256),
+    ("python-shell", 256),
+    ("wasmtime", 256),
+    ("dotnet-aot", 256),
+    ("node", 512),
+    ("java", 512),
+    ("dotnet-jit", 768),
+    ("powershell", 1024),
+    ("agent", 1536),
+];
 
-/// PEB I/O stack size for host-call data transfer.
-///
-/// Both the input stack (host→guest results) and output stack
-/// (guest→host calls) must hold a FlatBuffer-encoded message carrying
-/// a [`HOST_CALL_MAX`] payload plus its framing, the same 4 KiB reserve
-/// the guest subtracts.  Default Hyperlight stacks are only 16 KiB —
-/// too small for large file or network transfers.
-const IO_STACK_SIZE: usize = HOST_CALL_MAX + 4096;
+/// The runtime image a driver binary belongs to, for an initrd that is
+/// only a file.  The two Python variants share a driver and resolve to the
+/// smaller; the `agent` image is known by name (see
+/// [`runtime_scratch_mb`]).
+const DRIVER_RUNTIME: &[(&str, &str)] = &[
+    ("hl_pydriver", "python"),
+    ("hl_pywarmdriver", "python-shell"),
+    ("hl_nodedriver", "node"),
+    ("hl_dotnetdriver", "dotnet-jit"),
+    ("hl_javadriver", "java"),
+    ("hl_pwshdriver", "powershell"),
+    ("hl_quickjsdriver", "quickjs"),
+    ("hl_phpdriver", "php"),
+    ("hl_wasmtimedriver", "wasmtime"),
+    ("hl_bashdriver", "bash"),
+    ("hl_godriver", "go"),
+    ("hl_cdriver", "c"),
+    ("hl_rustdriver", "rust"),
+    ("hl_dotnetaotdriver", "dotnet-aot"),
+];
 
-/// PEB heap size.
-///
-/// Only needed for the boot stack (allocated before `ukplat_mem_init`).
-/// Can be dropped to 0 once the guest allocates the boot stack from
-/// scratch instead.
-const HEAP_SIZE: u64 = 0x10_0000; // 1 MiB
-
-/// The name a snapshot is saved under in its directory: this crate's
-/// version.  A snapshot is only good for the release that wrote it -- the
-/// host functions and their behaviour move with the release -- so a load
-/// by another version fails, and the error names the versions the
-/// directory holds.  (The version must stay a valid OCI tag: no `+build`
-/// metadata; the unit test below keeps that honest.)
-fn snapshot_tag() -> OciTag {
-    env!("CARGO_PKG_VERSION")
-        .parse()
-        .expect("the crate version is a valid OCI tag")
+/// The tested memory for a runtime image, by name (`python`, `node`,
+/// `agent`, …): [`RUNTIME_SCRATCH_MB`].
+pub fn runtime_scratch_mb(runtime: &str) -> Option<usize> {
+    RUNTIME_SCRATCH_MB
+        .iter()
+        .find(|(name, _)| *name == runtime)
+        .map(|(_, mb)| *mb)
 }
 
-/// Write a snapshot from [`AppSandbox::snapshot`] to `dir` as an OCI image
-/// layout, named by this crate's version.  Another process, or a later run
-/// of this one, reads it back with [`load_snapshot`],
-/// [`SandboxBuilder::from_snapshot_dir`] or [`AppSandbox::restore_from`];
-/// only this version of the crate can, since the host side a snapshot
-/// depends on moves with the release.  [`AppSandbox::snapshot_to`] does
-/// both steps in one.
+/// The scratch memory a guest booted from `initrd` gets when none is asked
+/// for: the runtime named in `etc/hluk-runtime` if the image carries one,
+/// else the tested size of the runtime image its driver belongs to
+/// ([`RUNTIME_SCRATCH_MB`]), else [`DEFAULT_SCRATCH_MB`].
+/// [`SandboxBuilder::boot`] uses it when
+/// [`scratch_mb`](SandboxBuilder::scratch_mb) was not called.
+pub fn default_scratch_mb(initrd: &Path) -> usize {
+    let scan = scan_cpio(initrd);
+    // A runtime marker takes priority: images that share a driver binary
+    // (agent and python-shell both use hl_pywarmdriver) write it so the
+    // right scratch size is chosen without --scratch-mb.
+    if let Some(mb) = scan.runtime.as_deref().and_then(runtime_scratch_mb) {
+        return mb;
+    }
+    scan.entry
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .and_then(driver_scratch_mb)
+        .unwrap_or(DEFAULT_SCRATCH_MB)
+}
+
+/// Whether `name` is the file name of one of the runtime drivers
+/// (`hl_pydriver`, …), each of which takes the host's environment again
+/// before every call.
+pub fn is_runtime_driver(name: &str) -> bool {
+    DRIVER_RUNTIME.iter().any(|(d, _)| *d == name)
+}
+
+/// [`default_scratch_mb`] from the driver's file name.
+fn driver_scratch_mb(driver: &str) -> Option<usize> {
+    DRIVER_RUNTIME
+        .iter()
+        .find(|(d, _)| *d == driver)
+        .and_then(|(_, runtime)| runtime_scratch_mb(runtime))
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn every_driver_maps_to_a_tested_size() {
+        for (driver, runtime) in DRIVER_RUNTIME {
+            assert!(
+                runtime_scratch_mb(runtime).is_some(),
+                "{driver}: {runtime} is not in RUNTIME_SCRATCH_MB"
+            );
+        }
+        assert_eq!(runtime_scratch_mb("python"), Some(256));
+        assert_eq!(runtime_scratch_mb("agent"), Some(1536));
+        assert_eq!(runtime_scratch_mb("cobol"), None);
+        assert_eq!(driver_scratch_mb("hl_nodedriver"), Some(512));
+        assert_eq!(
+            driver_scratch_mb("hl_pywarmdriver"),
+            Some(256),
+            "the shared Python driver resolves to the smaller image"
+        );
+        assert_eq!(driver_scratch_mb("hl_execdriver"), None);
+        assert!(is_runtime_driver("hl_pywarmdriver"));
+        assert!(!is_runtime_driver("hl_server"));
+    }
+
+    #[test]
+    fn an_unreadable_initrd_gets_the_flat_default() {
+        assert_eq!(
+            default_scratch_mb(Path::new("/nonexistent/rootfs.cpio")),
+            DEFAULT_SCRATCH_MB
+        );
+    }
+}
+
+/// Guest page size, the unit the virtqueue pools are sized in.
+const PAGE_SIZE: usize = hyperlight_common::vmem::PAGE_SIZE;
+
+/// What the guest keeps back from each half of the G2H pool: the
+/// message header, and a 4 KiB reserve for the Postcard control data
+/// (`HL_HCALL_FRAMING` in `plat/hyperlight/hcall.c`).
+const MSG_OVERHEAD: usize = hyperlight_common::transport::MsgHeader::SIZE + 4096;
+
+/// Pages in each half of the guest-to-host pool.  The guest splits the
+/// pool in two, a host call's request and its reply, and each half
+/// carries a 64 KiB payload (a file or socket transfer) plus
+/// [`MSG_OVERHEAD`].  Hyperlight's default pool (12 pages) is too small
+/// for that.
+const G2H_HALF_PAGES: usize = (64 * 1024 + MSG_OVERHEAD).div_ceil(PAGE_SIZE);
+const G2H_POOL_PAGES: usize = 2 * G2H_HALF_PAGES;
+
+/// Largest payload of one host call, in either direction: exactly what
+/// the guest computes from the pool geometry (`hl_hcall_max_payload()`
+/// in `plat/hyperlight/hcall.c`), 69,616 bytes. The host decides it
+/// alone, through the pool sizes, and the guest sizes every transfer
+/// buffer from it.  So a guest never sends more than this, and the host
+/// functions that hand back data (`fs_*` reads and listings,
+/// `net_recvfrom`, `HostCall` results) keep their whole reply within it,
+/// data and what comes with it; the kernel refuses a larger result rather
+/// than cut it short.
+pub(crate) const HOST_CALL_MAX: usize = G2H_HALF_PAGES * PAGE_SIZE - MSG_OVERHEAD;
+
+/// The largest guest function call, in bytes: a script, inline code or a
+/// call's input.  The kernel sizes its call buffers from the host-to-guest
+/// pool, so this is the host's alone to set.  1 MiB: past what a script
+/// usually is.  The pool and each buffer sized from it (the kernel's two
+/// copies of a call; a driver's call, result and reply buffers) take that
+/// much of the guest's memory, about 6 MiB, though pages only a call that
+/// large touches cost a snapshot and a restore nothing.
+pub const GUEST_CALL_MAX: usize =
+    H2G_BUFFERS * H2G_BUFFER_SIZE - hyperlight_common::transport::MsgHeader::SIZE;
+
+/// Receive buffers posted on the host-to-guest queue, one per descriptor of
+/// Hyperlight's default queue: the guest posts no more than the queue holds.
+const H2G_BUFFERS: usize = VmBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_SIZE;
+
+/// Each host-to-guest receive buffer, sized for [`H2G_BUFFERS`] to carry
+/// 1 MiB and its message header.
+const H2G_BUFFER_SIZE: usize = 32 * 1024;
+
+const H2G_POOL_PAGES: usize = H2G_BUFFERS * H2G_BUFFER_SIZE / PAGE_SIZE;
+
+/// The most a guest function call's strings may hold together (a script
+/// and its environment version, say): [`GUEST_CALL_MAX`] less a 4 KiB
+/// reserve for the Postcard control data, as a host call keeps
+/// ([`MSG_OVERHEAD`]).  A larger call is refused before it is sent
+/// ([`Error::CallTooLarge`]).
+pub const CALL_PAYLOAD_MAX: usize = GUEST_CALL_MAX - 4096;
+
+const _: () = {
+    assert!(HOST_CALL_MAX >= 64 * 1024);
+    // A guest function call can be as large as a host call's whole
+    // message (the kernel sizes `/dev/hlcall` buffers, which also take
+    // host call replies, from the larger of the two).
+    assert!(GUEST_CALL_MAX >= HOST_CALL_MAX);
+    assert!(H2G_BUFFER_SIZE.is_multiple_of(PAGE_SIZE));
+};
+
+/// Size the virtqueue pools for [`HOST_CALL_MAX`] and [`GUEST_CALL_MAX`]
+/// transfers.  The queue depths keep Hyperlight's defaults: this guest
+/// copies every message out of the pools, so buffer sizes and queue
+/// depths change nothing it measures, past how large a guest function
+/// call can be (see the transport notes in `docs/`).
+fn apply_transport(builder: VmBuilder) -> VmBuilder {
+    builder
+        .guest_to_host_pool_pages(G2H_POOL_PAGES)
+        .host_to_guest_buffer_size(H2G_BUFFER_SIZE)
+        .host_to_guest_pool_pages(H2G_POOL_PAGES)
+}
+
+/// A decoder for one stream of guest console output.  The guest sends
+/// bytes; a character split between two writes is held back until its end
+/// arrives, across drains (a program may print half of one in one step and
+/// the rest in the next), or the guest ends; bytes that are not UTF-8 read
+/// as U+FFFD.
+#[derive(Default)]
+struct GuestOutput {
+    /// The start of a character whose end is still to come.
+    partial: Vec<u8>,
+}
+
+impl GuestOutput {
+    /// Take `bytes` in; returns the text they completed.
+    fn push(&mut self, bytes: &[u8]) -> String {
+        let mut text = String::new();
+        self.join(bytes, &mut text);
+        text
+    }
+
+    /// [`push`](Self::push), for a write the caller owns: with nothing held
+    /// and bytes that are UTF-8, perhaps but for a character cut short at
+    /// the end (most writes), the text is the bytes themselves, not a copy.
+    fn push_owned(&mut self, bytes: Vec<u8>) -> String {
+        if !self.partial.is_empty() {
+            return self.push(&bytes);
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) if e.utf8_error().error_len().is_none() => {
+                let valid = e.utf8_error().valid_up_to();
+                let mut bytes = e.into_bytes();
+                self.partial = bytes.split_off(valid);
+                // `valid_up_to` bytes are UTF-8: this never falls back.
+                String::from_utf8(bytes).unwrap_or_default()
+            }
+            Err(e) => self.push(e.as_bytes()),
+        }
+    }
+
+    /// End the output: a character still cut short reads as U+FFFD.
+    /// Returns the text that adds.
+    fn finish(&mut self) -> String {
+        if self.partial.is_empty() {
+            return String::new();
+        }
+        self.partial.clear();
+        char::REPLACEMENT_CHARACTER.to_string()
+    }
+
+    fn join(&mut self, mut bytes: &[u8], text: &mut String) {
+        // Finish a character cut short by the last write with the few
+        // bytes it lacks; the rest is decoded where it lies.  The joined
+        // bytes can leave a new character cut short (the held one was
+        // not continued, and what follows starts another), so this goes
+        // on until nothing is held or the write is used up.
+        while let Some(&lead) = self.partial.first() {
+            if bytes.is_empty() {
+                return;
+            }
+            let width: usize = match lead {
+                0xf0.. => 4,
+                0xe0.. => 3,
+                _ => 2,
+            };
+            let take = width
+                .saturating_sub(self.partial.len())
+                .clamp(1, bytes.len());
+            self.partial.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            let joined = std::mem::take(&mut self.partial);
+            self.decode(&joined, text);
+        }
+        self.decode(bytes, text);
+    }
+
+    fn decode(&mut self, mut rest: &[u8], text: &mut String) {
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    text.push_str(s);
+                    return;
+                }
+                Err(e) => {
+                    let (valid, after) = rest.split_at(e.valid_up_to());
+                    // `valid_up_to` bytes are UTF-8: this never falls back.
+                    text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match e.error_len() {
+                        Some(bad) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[bad..];
+                        }
+                        // Cut short: keep it for the next write.
+                        None => {
+                            self.partial.extend_from_slice(after);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a snapshot depends on, as a tag suffix `k<kernel>-c<contract>`:
+/// the embedded kernel's SHA-256 (its first 16 hex digits; the kernel's
+/// code and host-call protocol are in the snapshot's memory) and the host
+/// contract number kept in `build.rs` (the host functions and their
+/// meaning, the pool sizes, the layout, the MSRs, the hyperlight-host
+/// release).  A snapshot loads under any release with the same key, so a
+/// release that changes neither keeps every saved snapshot.  (Hyperlight
+/// versions its own snapshot format besides, and refuses one it cannot
+/// read.)
+pub const SNAPSHOT_KEY: &str = env!("HLUK_SNAPSHOT_KEY");
+
+/// The name a snapshot is saved under in its directory: this release and
+/// its [`SNAPSHOT_KEY`], `<release>-<key>`.  A load matches the key
+/// ([`load_snapshot`]); the release is for the message when none does.
+/// (Both must stay valid in an OCI tag: no `+build` metadata; the unit
+/// test below keeps that honest.)
+fn snapshot_tag() -> OciTag {
+    format!("{}-{SNAPSHOT_KEY}", env!("CARGO_PKG_VERSION"))
+        .parse()
+        .expect("the crate version and the snapshot key make a valid OCI tag")
+}
+
+/// The key of a snapshot tag, `<release>-<key>`, or `None` for a tag of
+/// another shape (a snapshot from before keys was tagged by release alone).
+fn snapshot_tag_key(tag: &str) -> Option<&str> {
+    let at = tag.rfind("-k")?;
+    let key = &tag[at + 1..];
+    let (kernel, contract) = key[1..].split_once("-c")?;
+    let hex = kernel.len() == 16 && kernel.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex && !contract.is_empty() && contract.bytes().all(|b| b.is_ascii_digit())).then_some(key)
+}
+
+/// A snapshot tag as a message names it: `0.14.1 (k…-c1)`, or the tag
+/// itself when it carries no key.
+fn describe_snapshot_tag(tag: &str) -> String {
+    match snapshot_tag_key(tag) {
+        Some(key) => format!("{} ({key})", &tag[..tag.len() - key.len() - 1]),
+        None => tag.to_string(),
+    }
+}
+
+/// A MiB, the unit guest memory is sized in.
+pub const MIB: usize = 1024 * 1024;
+
+/// `n` MiB as a guest memory size: more than nothing, and a byte count
+/// that fits.
+pub fn scratch_mb_from(n: u64) -> Option<usize> {
+    usize::try_from(n)
+        .ok()
+        .filter(|mb| *mb > 0 && mb.checked_mul(MIB).is_some())
+}
+
+/// The namespace of what `hluk` records in a snapshot's metadata.
+const SNAPSHOT_META: &str = "hluk";
+
+/// The guest memory a snapshot was taken with, in MiB, as
+/// [`AppSandbox::snapshot`] records it; `None` for a snapshot a release
+/// before that took, or one of a guest restored from such a snapshot,
+/// whose size `hluk` does not know.
+pub fn snapshot_scratch_mb(snapshot: &Snapshot) -> Option<usize> {
+    let meta = snapshot
+        .metadata::<serde_json::Value>(SNAPSHOT_META)
+        .ok()??;
+    scratch_mb_from(meta.get("scratch_mb")?.as_u64()?)
+}
+
+/// Record in `snapshot` the guest memory it restores with, `scratch_mb`:
+/// the snapshot's layout holds it but does not show it, and a restore
+/// wants to tell whether the memory limit it runs under holds the guest.
+/// A snapshot taken to restore at another size records that size.  `None`
+/// (a guest restored from a snapshot that recorded nothing) records
+/// nothing rather than a guess.
+fn record_scratch_mb(snapshot: Arc<Snapshot>, scratch_mb: Option<usize>) -> Result<Arc<Snapshot>> {
+    let Some(scratch_mb) = scratch_mb else {
+        return Ok(snapshot);
+    };
+    Ok(snapshot.with_metadata(
+        SNAPSHOT_META,
+        &serde_json::json!({ "scratch_mb": scratch_mb }),
+    )?)
+}
+
+/// Write a snapshot from [`AppSandbox::snapshot`] (or
+/// [`AppSandbox::snapshot_with_scratch_mb`], whose scratch size it keeps)
+/// to `dir` as an OCI image layout, named by this release and its
+/// [`SNAPSHOT_KEY`].  Another process, or a later run of this one, reads
+/// it back with [`load_snapshot`], [`SandboxBuilder::from_snapshot_dir`]
+/// or [`AppSandbox::restore_from`]; any build with the same key can, since
+/// the key is the kernel and the host contract a snapshot depends on.
+/// [`AppSandbox::snapshot_to`] does both steps in one.
 pub fn save_snapshot(snapshot: &Snapshot, dir: impl AsRef<Path>) -> Result<()> {
     let digest = snapshot.save(dir.as_ref(), &snapshot_tag())?;
     debug!(dir = %dir.as_ref().display(), %digest, "snapshot saved");
@@ -231,14 +783,59 @@ pub fn save_snapshot(snapshot: &Snapshot, dir: impl AsRef<Path>) -> Result<()> {
 
 /// Read a snapshot written by [`save_snapshot`] back into memory, to boot
 /// ([`SandboxBuilder::from_snapshot`]) or restore ([`AppSandbox::restore`])
-/// any number of guests from one load.  The snapshot must come from this
-/// version of the crate; see [`save_snapshot`].
+/// any number of guests from one load.  The snapshot must have been saved
+/// with this build's [`SNAPSHOT_KEY`]; see [`save_snapshot`].
 pub fn load_snapshot(dir: impl AsRef<Path>) -> Result<Arc<Snapshot>> {
-    Ok(Arc::new(Snapshot::load(dir.as_ref(), snapshot_tag())?))
+    let dir = dir.as_ref();
+    // The index names every save by release and key.  Load the one with
+    // this build's key, whichever release saved it; otherwise say which
+    // releases did, and what to do.  With no index to read, the layout
+    // code reports that.
+    let tag = match snapshot_tags(dir) {
+        Some(tags) => match tags
+            .iter()
+            .find(|t| snapshot_tag_key(t) == Some(SNAPSHOT_KEY))
+        {
+            Some(tag) => tag.parse::<OciTag>().map_err(|e| {
+                Error::Hyperlight(hyperlight_host::new_error!("snapshot tag {:?}: {}", tag, e))
+            })?,
+            None => {
+                return Err(Error::SnapshotRelease {
+                    dir: dir.to_path_buf(),
+                    saved_by: if tags.is_empty() {
+                        "an unknown release".to_string()
+                    } else {
+                        tags.iter()
+                            .map(|t| describe_snapshot_tag(t))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                    this: format!("{} ({SNAPSHOT_KEY})", env!("CARGO_PKG_VERSION")),
+                });
+            }
+        },
+        None => snapshot_tag(),
+    };
+    Ok(Arc::new(Snapshot::load(dir, tag)?))
+}
+
+/// The tags of the OCI index in `dir`, one per save.  `None` when there
+/// is no index to read, which [`Snapshot::load`] reports.
+fn snapshot_tags(dir: &Path) -> Option<Vec<String>> {
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("index.json")).ok()?).ok()?;
+    Some(
+        index["manifests"]
+            .as_array()?
+            .iter()
+            .filter_map(|m| m["annotations"]["org.opencontainers.image.ref.name"].as_str())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// MSRs the Unikraft guest reads/writes, which hyperlight 0.17.0's
-/// default-deny KVM MSR filter must permit.
+/// default-deny KVM MSR filter must permit (x86 only).
 ///
 /// From 0.17.0 the vCPU runs behind a KVM MSR filter that faults (#GP)
 /// on any guest rdmsr/wrmsr of an MSR the host has not declared.  The
@@ -249,6 +846,7 @@ pub fn load_snapshot(dir: impl AsRef<Path>) -> Result<Arc<Snapshot>> {
 /// [`SandboxBuilder::boot`]) must declare the SAME set: a snapshot persists exactly
 /// the declared MSRs and restore rejects any it cannot map back onto the
 /// restoring VM's declared set.
+#[cfg(target_arch = "x86_64")]
 const GUEST_MSRS: &[u32] = &[
     0x277,       // IA32_PAT   — page-attribute table (paging init)
     0xC000_0081, // IA32_STAR  — syscall CS/SS selectors
@@ -272,6 +870,30 @@ const GUEST_MSRS: &[u32] = &[
 /// and sleeps run fast or slow by the ratio; the resume entry should ask
 /// again and re-base the clock (the wall clock is already re-anchored
 /// there).
+/// Yield flags (plat/hyperlight/step.c): the call in flight started and is
+/// still running; it returned, with a status and a result.
+const YIELD_CALL_STARTED: i32 = 1;
+const YIELD_CALL_DONE: i32 = 2;
+
+/// A fresh environment version: the kernel answers a driver's GETENV
+/// from its copy while calls carry the version it fetched under.  Unique
+/// across processes in practice (seeded from the clock), so a snapshot
+/// taken by one never matches a version another hands out.
+fn next_env_version() -> u64 {
+    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| std::sync::atomic::AtomicU64::new(wall_clock_ns() | 1))
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host's wall clock, in ns since the Unix epoch (0 if it is set
+/// before it): GetWallClockNs's answer, and GetResumeState's.
+fn wall_clock_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 fn host_tsc_hz() -> u64 {
     static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *HZ.get_or_init(|| {
@@ -312,12 +934,18 @@ fn host_tsc_hz() -> u64 {
     })
 }
 
-/// Declare [`GUEST_MSRS`] on a sandbox configuration.
-fn apply_guest_msrs(cfg: &mut SandboxConfiguration) -> Result<()> {
-    cfg.guest_msrs(GUEST_MSRS).map_err(|e| {
-        Error::Hyperlight(hyperlight_host::new_error!("declaring guest MSRs: {}", e))
-    })?;
-    Ok(())
+/// Declare [`GUEST_MSRS`] on a VM builder.
+#[cfg(target_arch = "x86_64")]
+fn apply_guest_msrs(builder: VmBuilder) -> Result<VmBuilder> {
+    builder
+        .guest_msrs(GUEST_MSRS)
+        .map_err(|e| Error::Hyperlight(hyperlight_host::new_error!("declaring guest MSRs: {}", e)))
+}
+
+/// arm64 has no MSRs to declare.
+#[cfg(not(target_arch = "x86_64"))]
+fn apply_guest_msrs(builder: VmBuilder) -> Result<VmBuilder> {
+    Ok(builder)
 }
 
 // ── Windows surrogate processes ────────────────────────────────────────
@@ -362,16 +990,31 @@ pub struct MountLimits {
     pub max_write_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+/// A host filesystem mount passed to the guest: a host directory, or an
+/// embedder's [`FsBackend`].
+#[derive(Clone)]
 pub struct Mount {
     /// Guest-visible mount point (e.g. `/mnt/data`).
     pub guest_path: String,
-    /// Host directory to expose.
+    /// Host directory to expose; empty for a mount served by a backend.
     pub host_path: PathBuf,
     /// Mount read-only (`true` → `MNT_RDONLY`, writes return `EROFS`).
     pub readonly: bool,
     /// Per-sandbox hostfs budgets for this mount.
     pub limits: MountLimits,
+    backend: Option<Arc<dyn FsBackend>>,
+}
+
+impl std::fmt::Debug for Mount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mount")
+            .field("guest_path", &self.guest_path)
+            .field("host_path", &self.host_path)
+            .field("readonly", &self.readonly)
+            .field("limits", &self.limits)
+            .field("backend", &self.backend.is_some())
+            .finish()
+    }
 }
 
 impl Mount {
@@ -385,6 +1028,7 @@ impl Mount {
             host_path: host_path.into(),
             readonly: false,
             limits: MountLimits::default(),
+            backend: None,
         }
     }
 
@@ -394,9 +1038,41 @@ impl Mount {
     /// guest (target) second.
     pub fn ro(host_path: impl Into<PathBuf>, guest_path: impl Into<String>) -> Self {
         Self {
-            guest_path: guest_path.into(),
-            host_path: host_path.into(),
             readonly: true,
+            ..Self::rw(host_path, guest_path)
+        }
+    }
+
+    /// Create a mount whose file operations `backend` serves, instead of
+    /// a host directory: the embedder decides each one (see
+    /// [`FsBackend`]).  Read-only if `readonly`, and then the backend is
+    /// asked only to read.
+    ///
+    /// The mount has no host directory: its `host_path` is empty.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use hyperlight_unikraft::{FsBackend, Mount, SandboxBuilder};
+    /// # fn quota_backend() -> Arc<dyn FsBackend> { unimplemented!() }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
+    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    ///     .mount(Mount::backend(quota_backend(), "/output", false))
+    ///     .boot()?;
+    /// sandbox.run("open('/output/result.txt', 'w').write('42')").await?;
+    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # }
+    /// ```
+    pub fn backend(
+        backend: Arc<dyn FsBackend>,
+        guest_path: impl Into<String>,
+        readonly: bool,
+    ) -> Self {
+        Self {
+            guest_path: guest_path.into(),
+            host_path: PathBuf::new(),
+            readonly,
+            backend: Some(backend),
             limits: MountLimits::default(),
         }
     }
@@ -476,6 +1152,229 @@ struct Guest {
 
 // ── GuestConfig ─────────────────────────────────────────────────────────
 
+/// A guest output stream, and the host function that carries it.
+#[derive(Clone, Copy)]
+enum Stream {
+    Out = 0,
+    Err = 1,
+}
+
+impl Stream {
+    fn host_function(self) -> &'static str {
+        match self {
+            Stream::Out => "HostWrite",
+            Stream::Err => "HostWriteErr",
+        }
+    }
+}
+
+/// Guest output taken from a sandbox ([`AppSandbox::take_output`],
+/// [`AppSandbox::take_stderr`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapturedOutput {
+    /// What was kept: everything the guest wrote since the last drain, or
+    /// its first bytes, up to [`SandboxBuilder::output_limit`], cut between
+    /// characters.
+    pub text: String,
+    /// How many bytes of text were left out: `text.len() + omitted` is all
+    /// the guest wrote since the last drain, as text (UTF-8, with a byte
+    /// that is not read as U+FFFD, three bytes); a character the guest has
+    /// only begun to write is in neither until it ends.
+    pub omitted: u64,
+}
+
+impl CapturedOutput {
+    /// Whether the limit left anything out.
+    pub fn truncated(&self) -> bool {
+        self.omitted > 0
+    }
+}
+
+/// What the write host functions keep of one stream until it is drained.
+#[derive(Default)]
+struct Capture {
+    text: String,
+    omitted: u64,
+}
+
+impl Capture {
+    /// Keep `msg`, or as much of it as fits in `limit` bytes, cut between
+    /// characters, and count the rest.  Once anything is left out, so is
+    /// everything after it until the next drain: what is kept is always the
+    /// beginning of the stream, never a beginning with holes.
+    fn push(&mut self, msg: &str, limit: usize) {
+        let mut keep = if self.omitted > 0 {
+            0
+        } else {
+            msg.len().min(limit.saturating_sub(self.text.len()))
+        };
+        while !msg.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        if keep > 0 {
+            // Grown up to the limit and no further: doubling the capacity
+            // would allocate up to twice the limit.
+            let need = self.text.len() + keep;
+            if need > self.text.capacity() {
+                let want = need.max(self.text.capacity() * 2).min(limit);
+                self.text.reserve_exact(want - self.text.len());
+            }
+            self.text.push_str(&msg[..keep]);
+        }
+        self.omitted += (msg.len() - keep) as u64;
+    }
+
+    fn take(&mut self) -> CapturedOutput {
+        let Capture { text, omitted } = std::mem::take(self);
+        CapturedOutput { text, omitted }
+    }
+}
+
+/// The guest's output on the host: where the write host functions send it,
+/// and what they keep of it for the embedder ([`SandboxBuilder::output_limit`],
+/// [`SandboxBuilder::echo_output`]).
+struct Console {
+    pending: hostconsole::OutputQueue,
+    /// Bytes each capture keeps between drains.
+    limit: usize,
+    /// Whether the output also goes to this process's stdout and stderr.
+    echo: bool,
+    /// Whether the guest may see its console as a terminal, where this
+    /// process's stdio is one ([`AppSandbox::console_terminal`]).
+    terminal: std::sync::atomic::AtomicBool,
+    /// Standard output and standard error, in the order written.
+    output: Mutex<Capture>,
+    /// Standard error alone.
+    stderr: Mutex<Capture>,
+    /// Each stream's decoder (standard output, standard error), so a
+    /// character one leaves cut short is not joined to the other's next
+    /// write.
+    decoders: Mutex<[GuestOutput; 2]>,
+    /// Whether each stream's echo is its decoded text rather than its bytes
+    /// (standard output, standard error): only for a Windows console, which
+    /// takes nothing but UTF-8 (Rust's stdio refuses other bytes there), so
+    /// there bytes that are not UTF-8, and a character the guest leaves cut
+    /// short, read as U+FFFD, as in the captures.
+    echo_text: [bool; 2],
+}
+
+impl Console {
+    fn new(limit: usize, echo: bool, terminal: bool) -> Self {
+        Self {
+            pending: hostconsole::OutputQueue::default(),
+            limit,
+            echo,
+            terminal: terminal.into(),
+            output: Mutex::default(),
+            stderr: Mutex::default(),
+            decoders: Mutex::default(),
+            echo_text: [Stream::Out, Stream::Err].map(|stream| {
+                use std::io::IsTerminal;
+                echo && cfg!(windows)
+                    && match stream {
+                        Stream::Out => std::io::stdout().is_terminal(),
+                        Stream::Err => std::io::stderr().is_terminal(),
+                    }
+            }),
+        }
+    }
+
+    /// Take `bytes` written to `stream` in: echo them, decode them as they
+    /// come (see [`GuestOutput`]), and capture the text.  Echoed before they
+    /// are decoded, so a failed echo (a closed pipe) leaves the decoder and
+    /// both captures as they were, unless the echo is the decoded text
+    /// ([`echo_text`](Self::echo_text)).
+    fn write(&self, stream: Stream, bytes: Vec<u8>) {
+        let echo_text = self.echo_text[stream as usize];
+        if !echo_text {
+            self.echo(stream, &bytes);
+        }
+        let text = self.decoders.lock().unwrap()[stream as usize].push_owned(bytes);
+        if echo_text {
+            self.echo(stream, text.as_bytes());
+        }
+        self.capture(stream, &text);
+    }
+
+    /// Echo `bytes`, written to `stream`, to this process's stdout or
+    /// stderr as they are, flushed, unless echo is off.  [`write`](Self::write)
+    /// passes the guest's bytes, not their decoded text, but for a text echo
+    /// ([`echo_text`](Self::echo_text)): what a program writes need not be
+    /// UTF-8 (`gzip -c`, `tar c`, an image), and a character split between
+    /// two writes goes out whole once both have.  A failed write panics, as
+    /// `print!` does, so `hluk run | head -1` ends when its reader does.
+    /// A chunk that is UTF-8 on its own goes through `print!`/`eprint!`, so a
+    /// test harness still captures it; only one that is not is written as
+    /// bytes, past that capture: a test of such output runs the program, or
+    /// itself, in a child.  Either way the same bytes reach the fd.
+    fn echo(&self, stream: Stream, bytes: &[u8]) {
+        use std::io::Write;
+        if !self.echo || bytes.is_empty() {
+            return;
+        }
+        match stream {
+            Stream::Out => {
+                let mut out = std::io::stdout().lock();
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => {
+                        print!("{text}");
+                        out.flush()
+                    }
+                    Err(_) => out.write_all(bytes).and_then(|()| out.flush()),
+                }
+                .unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
+            }
+            // Unbuffered: nothing to flush.
+            Stream::Err => match std::str::from_utf8(bytes) {
+                Ok(text) => eprint!("{text}"),
+                Err(_) => std::io::stderr()
+                    .lock()
+                    .write_all(bytes)
+                    .unwrap_or_else(|e| panic!("failed printing to stderr: {e}")),
+            },
+        }
+    }
+
+    /// Keep `text`, written to `stream`, up to the limit: with the rest, and
+    /// on its own for standard error.
+    fn capture(&self, stream: Stream, text: &str) {
+        if let Stream::Err = stream {
+            self.stderr.lock().unwrap().push(text, self.limit);
+        }
+        self.output.lock().unwrap().push(text, self.limit);
+    }
+
+    /// End the output: a character either stream left cut short reads as
+    /// U+FFFD in the captures, and in a text echo
+    /// ([`echo_text`](Self::echo_text)); a byte echo already has its bytes.
+    fn finish(&self) {
+        for stream in [Stream::Out, Stream::Err] {
+            let text = self.decoders.lock().unwrap()[stream as usize].finish();
+            if self.echo_text[stream as usize] {
+                self.echo(stream, text.as_bytes());
+            }
+            self.capture(stream, &text);
+        }
+    }
+
+    /// Drop a character cut short, on a restore: the bytes held may be the
+    /// discarded timeline's, and which they are is not known here, so a
+    /// character the snapshot's own timeline left cut short is dropped too
+    /// (its end, should the restored guest write it, reads as U+FFFD).
+    fn forget(&self) {
+        self.pending.clear();
+        for decoder in self.decoders.lock().unwrap().iter_mut() {
+            decoder.partial.clear();
+        }
+    }
+}
+
+impl Default for Console {
+    fn default() -> Self {
+        Self::new(usize::MAX, true, false)
+    }
+}
+
 /// Runtime parameters for the guest's host functions.
 ///
 /// Built once during sandbox setup, then used to register identical
@@ -483,18 +1382,26 @@ struct Guest {
 ///
 /// The fields are internal — a caller receives a `GuestConfig` from
 /// [`SandboxBuilder::boot`] and interacts with it through the
-/// methods ([`set_env_vars`](Self::set_env_vars), [`drain_output`](Self::drain_output)).
+/// methods ([`set_env_vars`](Self::set_env_vars), [`take_stderr`](Self::take_stderr),
+/// [`drain_output`](Self::drain_output)).
 pub(crate) struct GuestConfig {
     cmdline: String,
-    scratch_size: usize,
+    /// The guest's memory in bytes; `None` for a guest restored from a
+    /// snapshot that did not record its size, which the snapshot's own
+    /// layout sizes.
+    scratch_size: Option<usize>,
     initrd_base: u64,
     initrd_size: u64,
     /// Host filesystem mounts.
     mounts: Vec<Mount>,
-    /// Captured guest stdout — accumulated by the HostPrint callback.
-    output: Arc<Mutex<String>>,
+    /// The guest's output, captured by the HostWrite and HostWriteErr
+    /// callbacks.
+    console: Arc<Console>,
     /// NUL-separated KEY=VALUE pairs for guest env vars.
     env_str: Arc<Mutex<String>>,
+    /// The guest's `/etc/resolv.conf`, written by the kernel at boot and on
+    /// every restore; empty leaves the rootfs's own file in place.
+    resolv_conf: Arc<Mutex<String>>,
     /// Host networking state (`None` = networking disabled).  Shared with
     /// the `net_*` host functions; kept here for the inter-step wait of
     /// the cooperative step model.
@@ -502,8 +1409,24 @@ pub(crate) struct GuestConfig {
     /// Events from the guest's last entry, in order; shared with the event
     /// host functions, which push, and drained by [`absorb`](Self::absorb).
     events: Arc<Mutex<Vec<Event>>>,
+    /// What the call in flight returned (with `CallDone`), taken by
+    /// [`AppSandbox::take_result`]; cleared when a call is submitted.
+    result: Arc<Mutex<Option<Vec<u8>>>>,
+    /// The embedder's functions, served through `HostCall`.
+    host_functions: HostFunctionTable,
+    async_inbox: Arc<Mutex<async_calls::Inbox>>,
+    async_calls: async_calls::PendingCalls,
+    clean_scratch_bytes: u64,
+    async_poisoned: bool,
+    batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
+    halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
     guest: Mutex<Guest>,
+    /// Where this sandbox's time goes (off unless asked for).
+    profile: Arc<profile::Profile>,
+    /// The environment's version, sent with every call (see
+    /// [`next_env_version`]): new when it changes, and on every restore.
+    env_version: std::sync::atomic::AtomicU64,
     /// Optional bounded broker state, absent unless explicitly registered.
     broker_runtime: Option<broker_runtime::BrokerRuntime>,
 }
@@ -513,34 +1436,69 @@ impl GuestConfig {
     #[allow(clippy::too_many_arguments)]
     fn new(
         cmdline: String,
-        scratch_size: usize,
+        scratch_size: Option<usize>,
         initrd_base: u64,
         initrd_size: u64,
         mounts: Vec<Mount>,
         network: Option<NetworkPolicy>,
         listen_ports: Option<ListenPorts>,
+        listen_redirect: Option<IpAddr>,
     ) -> Self {
-        // Networking is opt-in: no policy, no `net_*` host functions and
-        // nothing for the inter-step wait to watch.
-        let net = network.map(|policy| Arc::new(hostnet::Net::new(policy, listen_ports)));
+        // Networking is opt-in: no policy, no host sockets and nothing for
+        // the inter-step wait to watch (the `net_*` functions still exist,
+        // refusing; see `register`).  Ports to listen on are an opt-in of
+        // their own, for inbound only: the guest may serve on them but
+        // reach nothing, as under an allow list that lists nothing.
+        let network = network.or_else(|| {
+            listen_ports
+                .as_ref()
+                .map(|_| NetworkPolicy::AllowList(AllowList::empty()))
+        });
+        let net = network.map(|policy| {
+            Arc::new(hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect))
+        });
+        let async_inbox: Arc<Mutex<async_calls::Inbox>> = Arc::default();
         Self {
             cmdline,
             scratch_size,
             initrd_base,
             initrd_size,
             mounts,
-            output: Arc::new(Mutex::new(String::new())),
+            console: Arc::default(),
             env_str: Arc::new(Mutex::new(String::new())),
+            resolv_conf: Arc::new(Mutex::new(String::new())),
             net,
             events: Arc::new(Mutex::new(Vec::new())),
+            result: Arc::new(Mutex::new(None)),
+            host_functions: HostFunctionTable::default(),
+            async_calls: async_calls::PendingCalls::new(async_inbox.clone()),
+            async_inbox,
+            clean_scratch_bytes: 0,
+            async_poisoned: false,
+            batch_filesystem: Mutex::default(),
+            halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
+            profile: profile::Profile::new(),
+            env_version: std::sync::atomic::AtomicU64::new(next_env_version()),
             broker_runtime: None,
         }
     }
 
+    /// The embedder's host functions; set before [`register`](Self::register).
+    fn with_host_functions(mut self, table: HostFunctionTable) -> Self {
+        self.host_functions = table;
+        self
+    }
+
+    /// Where the guest's output goes; set before [`register`](Self::register).
+    fn with_console(mut self, console: Console) -> Self {
+        self.console = Arc::new(console);
+        self
+    }
+
     /// How much scratch memory to give the paging frame allocator (75%).
     fn paging_budget(&self) -> u64 {
-        (self.scratch_size as u64) * 3 / 4
+        (self.scratch_size.unwrap_or(DEFAULT_SCRATCH_MB * MIB) as u64) * 3 / 4
     }
 
     /// Top of the exception stack in guest virtual address space.
@@ -556,14 +1514,14 @@ impl GuestConfig {
     /// prefer [`SandboxBuilder::env`], which applies these before the guest
     /// boots.  This setter updates the environment for subsequent `run()`
     /// dispatches: each dispatch calls `hl_env_refresh()`, which re-queries
-    /// the host and calls `setenv()` for every returned variable.
+    /// the host and sets each returned variable that changed.
     ///
     /// **Caveat — full replace, not merge**: This replaces the entire
-    /// env var set, not merging with the previous one.  Variables
-    /// removed from the host side will **not** be unset in the guest's
-    /// glibc `environ` — `hl_env_refresh()` only calls `setenv()`,
-    /// never `unsetenv()`.  Stale variables from earlier dispatches
-    /// linger in the guest until it is restored from a snapshot.
+    /// env var set, not merging with the previous one.  The Python
+    /// drivers unset a variable removed from the host side; the others'
+    /// `hl_env_refresh()` only sets variables, never unsets them, so
+    /// there stale variables from earlier dispatches linger until the
+    /// guest is restored from a snapshot.
     ///
     /// ```no_run
     /// # use hyperlight_unikraft::SandboxBuilder;
@@ -573,106 +1531,290 @@ impl GuestConfig {
     /// ```
     pub fn set_env_vars(&self, vars: &[(&str, &str)]) {
         let mut s = String::new();
-        for (k, v) in vars {
+        // A name given twice (a project's and a run's): the last wins, and
+        // the guest is told it once.
+        let last = |i: usize, k: &str| !vars[i + 1..].iter().any(|(later, _)| *later == k);
+        for (_, (k, v)) in vars.iter().enumerate().filter(|(i, (k, _))| last(*i, k)) {
             s.push_str(k);
             s.push('=');
             s.push_str(v);
             s.push('\0');
         }
         *self.env_str.lock().unwrap() = s;
+        self.env_version
+            .store(next_env_version(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Drain captured guest output, clearing the buffer.
+    fn env_version(&self) -> u64 {
+        self.env_version.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The resolver configuration the kernel writes as the guest's
+    /// `/etc/resolv.conf`: at boot, and again on every restore, so a
+    /// snapshot taken elsewhere resolves names where it now runs.  Empty
+    /// leaves the rootfs's own file in place.
+    ///
+    /// glibc's parallel A and AAAA queries do not work through the socket
+    /// layer, so `options single-request` is added unless the caller set
+    /// an options line of their own that has it.
+    fn set_resolv_conf(&self, content: &str) {
+        *self.resolv_conf.lock().unwrap() = with_single_request(content);
+    }
+
+    /// Take the captured guest output, clearing it and the standard-error
+    /// capture, so a caller that never drains standard error does not
+    /// grow it.
+    pub fn take_output(&self) -> CapturedOutput {
+        self.console.stderr.lock().unwrap().take();
+        self.console.output.lock().unwrap().take()
+    }
+
+    /// Take the captured guest standard error, clearing it.
+    pub fn take_stderr(&self) -> CapturedOutput {
+        self.console.stderr.lock().unwrap().take()
+    }
+
+    /// Drain captured guest output: [`take_output`](Self::take_output)'s
+    /// text.
     pub fn drain_output(&self) -> String {
-        self.output.lock().unwrap().split_off(0)
+        self.take_output().text
+    }
+
+    /// The write host function for `stream`: the guest's bytes, echoed and
+    /// captured up to the limit (see [`Console::write`]) — standard error
+    /// both with the rest and on its own.  The guest is told all of its
+    /// bytes were written, kept or not.
+    fn write_host_function(
+        &self,
+        stream: Stream,
+    ) -> impl Fn(Vec<u8>) -> hyperlight_host::Result<i32> + Send + Sync + 'static {
+        let prof = self.profile.clone();
+        let console = self.console.clone();
+        let name = stream.host_function();
+        move |bytes: Vec<u8>| {
+            let _profile = prof.host(name);
+            let written = bytes.len() as i32;
+            console.write(stream, bytes);
+            Ok(written)
+        }
+    }
+
+    /// Register `stream`'s write host function, name and closure from the
+    /// one value so they cannot disagree.
+    fn register_write(&self, target: &mut impl Registerable, stream: Stream) -> Result<()> {
+        target.register_host_function(stream.host_function(), self.write_host_function(stream))?;
+        Ok(())
     }
 
     /// Register host functions on any [`Registerable`] target.
     ///
-    /// Works for both the init path (`UninitializedSandbox`) and the
-    /// snapshot-restore path (`HostFunctions`).
+    /// Both a boot and a snapshot restore register into a `HostFunctions`
+    /// that the VM builder takes.
     pub fn register(&self, target: &mut impl Registerable) -> Result<()> {
-        // Override Hyperlight's default HostPrint (which wraps output in
-        // green ANSI on stdout) — send guest output to stdout uncolored,
-        // and capture it for programmatic access.
-        let output = self.output.clone();
+        // Guest console output, uncolored (Hyperlight's own HostPrint wraps
+        // it in green ANSI), and captured for programmatic access.
+        self.register_write(target, Stream::Out)?;
+
+        // Hyperlight registers a HostPrint of its own, which this kernel
+        // does not call; one that another guest or driver might is taken as
+        // standard output, so it is captured and echoed like the rest
+        // rather than printed in green past `echo_output(false)`.
+        // Through the same decoder, so it lands in order with HostWrite
+        // (and is timed as HostWrite by `--profile`).
+        let write = self.write_host_function(Stream::Out);
         target.register_host_function(
             "HostPrint",
-            move |msg: String| -> hyperlight_host::Result<i32> {
-                use std::io::Write;
-                let len = msg.len() as i32;
-                print!("{msg}");
-                let _ = std::io::stdout().flush();
-                output.lock().unwrap().push_str(&msg);
-                Ok(len)
+            move |msg: String| -> hyperlight_host::Result<i32> { write(msg.into_bytes()) },
+        )?;
+
+        self.register_write(target, Stream::Err)?;
+
+        let cmdline = self.cmdline.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetCmdLine",
+            move || -> hyperlight_host::Result<String> {
+                let _profile = prof.host("GetCmdLine");
+                Ok(cmdline.clone())
             },
         )?;
 
-        let cmdline = self.cmdline.clone();
-        target
-            .register_host_function("GetCmdLine", move || -> hyperlight_host::Result<String> {
-                Ok(cmdline.clone())
-            })?;
+        // The mount table this host serves.  A restored guest makes its own
+        // match on `resume`; a fresh guest boots with the same list from its
+        // cmdline.
+        let fstab = fstab_entries(&self.mounts)?;
+        let mounts = fstab.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetMounts",
+            move || -> hyperlight_host::Result<String> {
+                let _profile = prof.host("GetMounts");
+                Ok(mounts.clone())
+            },
+        )?;
 
         let budget = self.paging_budget();
+        let prof = self.profile.clone();
         target.register_host_function(
             "GetPagingBudget",
-            move || -> hyperlight_host::Result<u64> { Ok(budget) },
+            move || -> hyperlight_host::Result<u64> {
+                let _profile = prof.host("GetPagingBudget");
+                Ok(budget)
+            },
         )?;
 
         let base = self.initrd_base;
-        target
-            .register_host_function("GetInitrdBase", move || -> hyperlight_host::Result<u64> {
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetInitrdBase",
+            move || -> hyperlight_host::Result<u64> {
+                let _profile = prof.host("GetInitrdBase");
                 Ok(base)
-            })?;
+            },
+        )?;
 
         let size = self.initrd_size;
-        target
-            .register_host_function("GetInitrdSize", move || -> hyperlight_host::Result<u64> {
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetInitrdSize",
+            move || -> hyperlight_host::Result<u64> {
+                let _profile = prof.host("GetInitrdSize");
                 Ok(size)
-            })?;
+            },
+        )?;
 
         let est = self.exn_stack_top();
-        target
-            .register_host_function("GetExnStackTop", move || -> hyperlight_host::Result<u64> {
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetExnStackTop",
+            move || -> hyperlight_host::Result<u64> {
+                let _profile = prof.host("GetExnStackTop");
                 Ok(est)
-            })?;
+            },
+        )?;
 
-        target.register_host_function("GetWallClockNs", || -> hyperlight_host::Result<u64> {
-            Ok(std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0))
-        })?;
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetWallClockNs",
+            move || -> hyperlight_host::Result<u64> {
+                let _profile = prof.host("GetWallClockNs");
+                Ok(wall_clock_ns())
+            },
+        )?;
 
         // The guest's clock is the TSC, whose frequency KVM does not tell
         // it (no CPUID.15H, no hypervisor leaf); without this it assumes
         // 2.5 GHz and its clock runs fast or slow by the difference.
-        target.register_host_function("GetTscHz", || -> hyperlight_host::Result<u64> {
+        let prof = self.profile.clone();
+        target.register_host_function("GetTscHz", move || -> hyperlight_host::Result<u64> {
+            let _profile = prof.host("GetTscHz");
             Ok(host_tsc_hz())
         })?;
 
-        target
-            .register_host_function("GetHostFsChunkSize", || -> hyperlight_host::Result<u64> {
+        // Entropy for the guest's CSPRNG where the CPU has no generator the
+        // kernel can use (arm64 without FEAT_RNG).  The guest asks at boot
+        // and again when it reseeds after a restore, so clones diverge.
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetRandomBytes",
+            move |len: u64| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("GetRandomBytes");
+                let mut buf = vec![0u8; len.min(RANDOM_BYTES_MAX) as usize];
+                getrandom::fill(&mut buf)
+                    .map_err(|e| hyperlight_host::new_error!("host entropy unavailable: {}", e))?;
+                Ok(buf)
+            },
+        )?;
+
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetHostFsChunkSize",
+            move || -> hyperlight_host::Result<u64> {
+                let _profile = prof.host("GetHostFsChunkSize");
                 Ok(hostfs::CHUNK as u64)
-            })?;
+            },
+        )?;
 
         // ── Environment variables ─────────────────────────────────
         let env_str = self.env_str.clone();
-        target
-            .register_host_function("GetEnvVars", move || -> hyperlight_host::Result<String> {
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetEnvVars",
+            move || -> hyperlight_host::Result<String> {
+                let _profile = prof.host("GetEnvVars");
                 Ok(env_str.lock().unwrap().clone())
-            })?;
+            },
+        )?;
+
+        // ── Resume state ──────────────────────────────────────────
+        // What a restored guest asks its new host for on `resume`, in one
+        // exit rather than three: the wall clock (u64 ns), then the mount
+        // table and the resolver configuration, each a u32 length and its
+        // bytes, as GetMounts and GetResolvConf answer them.
+        let mounts = fstab;
+        let resolv_conf = self.resolv_conf.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetResumeState",
+            move || -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("GetResumeState");
+                // The same answers GetWallClockNs, GetMounts and
+                // GetResolvConf give, one exit for all three.
+                let resolv = resolv_conf.lock().unwrap();
+                let mut state = Vec::with_capacity(16 + mounts.len() + resolv.len());
+                state.extend_from_slice(&wall_clock_ns().to_le_bytes());
+                for part in [mounts.as_bytes(), resolv.as_bytes()] {
+                    state.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                    state.extend_from_slice(part);
+                }
+                Ok(state)
+            },
+        )?;
+
+        // ── Resolver configuration ────────────────────────────────
+        let resolv_conf = self.resolv_conf.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "GetResolvConf",
+            move || -> hyperlight_host::Result<String> {
+                let _profile = prof.host("GetResolvConf");
+                Ok(resolv_conf.lock().unwrap().clone())
+            },
+        )?;
 
         // ── Stdin ─────────────────────────────────────────────────
+        // Bytes, as stdin has them: a read can end inside a character, and
+        // what is piped in need not be text.
+        let prof = self.profile.clone();
         target.register_host_function(
             "ReadStdin",
-            move || -> hyperlight_host::Result<String> {
+            move || -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("ReadStdin");
                 use std::io::Read;
                 let mut data = vec![0u8; 4096];
-                let n = std::io::stdin().read(&mut data).unwrap_or(0);
+                let n = std::io::stdin()
+                    .read(&mut data)
+                    .map_err(|error| hyperlight_host::new_error!("stdin read failed: {}", error))?;
                 data.truncate(n);
-                Ok(String::from_utf8_lossy(&data).into_owned())
+                Ok(data)
+            },
+        )?;
+
+        // ── Terminal ──────────────────────────────────────────────
+        // Whether the guest's console is a terminal, which programs ask
+        // (isatty) to choose colours, prompts and buffering.  Stream 0 is
+        // its input and output, one file in the guest: a terminal only
+        // where this process's stdin is one and the output reaches one.
+        // Stream 1 is its standard error.  Never before the embedder says
+        // ([`AppSandbox::console_terminal`]), and asked each time, so a
+        // restored guest answers for the run that restored it.
+        let console = self.console.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "ConsoleIsTerminal",
+            move |stream: i32| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("ConsoleIsTerminal");
+                Ok(hostconsole::is_terminal(&console, stream))
             },
         )?;
 
@@ -681,30 +1823,47 @@ impl GuestConfig {
         // They are only recorded here, in order; `absorb` reads them once
         // the entry has halted.
         let events = self.events.clone();
-        target.register_host_function("Yield", move |ns: u64| -> hyperlight_host::Result<i32> {
-            // Keep the absolute deadline so time the host spends elsewhere
-            // counts against it and the guest timer still fires on schedule.
-            let until = (ns != 0).then(|| Instant::now() + Duration::from_nanos(ns));
-            events
-                .lock()
-                .unwrap()
-                .push(Event::Outcome(Yield::Blocked { until }));
-            Ok(0)
-        })?;
+        let prof = self.profile.clone();
+        let result = self.result.clone();
+        target.register_host_function(
+            "Yield",
+            move |ns: u64,
+                  flags: i32,
+                  status: i32,
+                  bytes: Vec<u8>|
+                  -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("Yield");
+                Self::record_yield(&events, &result, ns, flags, status, bytes)
+                    .map_err(|error| HyperlightError::Error(error.to_string()))?;
+                Ok(0)
+            },
+        )?;
         let events = self.events.clone();
+        let prof = self.profile.clone();
         target.register_host_function("DriverReady", move || -> hyperlight_host::Result<i32> {
+            let _profile = prof.host("DriverReady");
             events.lock().unwrap().push(Event::DriverReady);
             Ok(0)
         })?;
         let events = self.events.clone();
+        let prof = self.profile.clone();
         target.register_host_function("CallStarted", move || -> hyperlight_host::Result<i32> {
+            let _profile = prof.host("CallStarted");
             events.lock().unwrap().push(Event::CallStarted);
             Ok(0)
         })?;
+        // The call returned: its status, and what it returned (empty:
+        // nothing), in one exit.
         let events = self.events.clone();
+        let result = self.result.clone();
+        let prof = self.profile.clone();
         target.register_host_function(
             "CallDone",
-            move |status: i32| -> hyperlight_host::Result<i32> {
+            move |status: i32, bytes: Vec<u8>| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("CallDone");
+                if !bytes.is_empty() {
+                    *result.lock().unwrap() = Some(bytes);
+                }
                 let done = if status == 0 {
                     Yield::CallDone
                 } else {
@@ -714,18 +1873,77 @@ impl GuestConfig {
                 Ok(0)
             },
         )?;
+        // The embedder's functions, all behind one name: the kernel
+        // forwards a driver's HLCALL_IOC_HOSTCALL here as it is.
+        let table = self.host_functions.clone();
+        let inbox = self.async_inbox.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "HostCall",
+            move |name: String, args: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("HostCall");
+                Ok(dispatch_host_call(&table, &inbox, &name, &args))
+            },
+        )?;
+        let inbox = self.async_inbox.clone();
+        target.register_host_function(
+            "AsyncHostCallInit",
+            move |version: u64| -> hyperlight_host::Result<u64> {
+                if version != async_calls::VERSION {
+                    return Err(HyperlightError::Error(
+                        "incompatible async host-call ABI".into(),
+                    ));
+                }
+                inbox.lock().unwrap().negotiated = true;
+                Ok(async_calls::VERSION)
+            },
+        )?;
+        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
+        *self.batch_filesystem.lock().unwrap() = filesystem.clone();
+        let table = self.host_functions.clone();
+        let inbox = self.async_inbox.clone();
+        let net = self
+            .net
+            .clone()
+            .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+        let prof = self.profile.clone();
+        let console = self.console.clone();
+        target.register_host_function(
+            "AsyncHostCallBatch",
+            move |bytes: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("AsyncHostCallBatch");
+                async_batch::submit(
+                    &bytes,
+                    &table,
+                    &net,
+                    &inbox,
+                    &filesystem,
+                    &console,
+                    &prof,
+                    false,
+                )
+                .map_err(|error| HyperlightError::Error(error.to_string()))
+            },
+        )?;
         let events = self.events.clone();
+        let prof = self.profile.clone();
         target.register_host_function(
             "CallRejected",
             move || -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("CallRejected");
                 events.lock().unwrap().push(Event::CallRejected);
                 Ok(0)
             },
         )?;
         let events = self.events.clone();
+        let prof = self.profile.clone();
+        let console = self.console.clone();
         target.register_host_function(
             "Exited",
             move |status: i32| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("Exited");
+                // Nothing will finish a character the process left cut short.
+                console.finish();
                 events
                     .lock()
                     .unwrap()
@@ -734,16 +1952,20 @@ impl GuestConfig {
             },
         )?;
 
-        // The filesystem and networking host functions exist only when
-        // there is something for them to serve: no mounts, no `fs_*`; no
-        // policy, no `net_*`.  (A guest restored without the mounts its
-        // snapshot was saved with gets EIO on them, as the kernel treats
-        // a missing host function.)
-        if !self.mounts.is_empty() {
-            hostfs::register(target, &self.mounts)?;
-        }
-        if let Some(net) = &self.net {
-            hostnet::register(target, net)?;
+        // The `fs_*` and `net_*` functions are registered on every path, so
+        // a restore offers every host function the snapshot's guest can
+        // call.  Without a policy the network refuses every `socket()`, so
+        // a guest saved under one and restored without it has its sockets
+        // die on resume, and one saved without and restored under one gets
+        // to use the network.
+        match &self.net {
+            Some(net) => hostnet::register(target, net, &self.profile, &self.async_inbox)?,
+            None => hostnet::register(
+                target,
+                &Arc::new(hostnet::Net::disabled()),
+                &self.profile,
+                &self.async_inbox,
+            )?,
         }
         Self::register_broker_host_functions(target, self.broker_runtime.as_ref())?;
 
@@ -803,17 +2025,119 @@ impl GuestConfig {
     /// One VM entry: call `name`, then read what the guest said during it.
     /// The guest runs its scheduler until every thread is blocked and
     /// halts; see [`absorb`](Self::absorb) for how the events reduce.
-    fn enter<Args>(&self, sandbox: &mut MultiUseSandbox, name: &str, args: Args) -> Result<Yield>
+    fn enter<Args>(&self, sandbox: &mut Sandbox, name: &str, args: Args) -> Result<Yield>
     where
         Args: hyperlight_host::func::ParameterTuple,
     {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.
         self.events.lock().unwrap().clear();
-        sandbox.call::<()>(name, args)?;
+        let report = match self
+            .profile
+            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        {
+            Ok(report) => report,
+            Err(e) => {
+                // A guest stopped short (an abort, a crash, a cancel) poisons
+                // the sandbox: its timeline ends here, and a character it left
+                // cut short with it.  A call refused before the guest ran (too
+                // large for H2G, say) leaves it going, and the character too.
+                if sandbox.status().is_poisoned() {
+                    self.console.finish();
+                }
+                return Err(e.into());
+            }
+        };
+        if !report.is_empty()
+            && let Err(error) = self.accept_halt_report(&report)
+        {
+            self.halt_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.async_inbox.lock().unwrap().clear();
+            self.console.finish();
+            return Err(Error::Wait(std::io::Error::other(error.to_string())));
+        }
         let yielded = self.absorb()?;
         debug!(?yielded, name, "entry");
         Ok(yielded)
+    }
+
+    fn record_yield(
+        events: &Mutex<Vec<Event>>,
+        result: &Mutex<Option<Vec<u8>>>,
+        ns: u64,
+        flags: i32,
+        status: i32,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let until = if ns == 0 {
+            None
+        } else {
+            Some(
+                Instant::now()
+                    .checked_add(Duration::from_nanos(ns))
+                    .ok_or_else(|| anyhow::anyhow!("guest deadline out of range"))?,
+            )
+        };
+        let mut events = events.lock().unwrap();
+        if flags & YIELD_CALL_STARTED != 0 {
+            events.push(Event::CallStarted);
+        }
+        if flags & YIELD_CALL_DONE != 0 {
+            if !bytes.is_empty() {
+                *result.lock().unwrap() = Some(bytes);
+            }
+            events.push(Event::Outcome(if status == 0 {
+                Yield::CallDone
+            } else {
+                Yield::CallFailed { status }
+            }));
+        }
+        events.push(Event::Outcome(Yield::Blocked { until }));
+        Ok(())
+    }
+
+    fn accept_halt_report(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let report = async_batch::HaltReport::decode(bytes)?;
+        self.async_inbox
+            .lock()
+            .unwrap()
+            .check_guest_ids(&report.ids)
+            .map_err(anyhow::Error::msg)?;
+        // Anchor the deadline before preparing host operations.
+        Self::record_yield(
+            &self.events,
+            &self.result,
+            report.ns,
+            report.flags,
+            report.status,
+            report.result.to_vec(),
+        )?;
+        if !report.batch.is_empty() {
+            let filesystem = self.batch_filesystem.lock().unwrap().clone();
+            let net = self
+                .net
+                .clone()
+                .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+            let ids = self.profile.time("halt submissions", || {
+                async_batch::submit(
+                    report.batch,
+                    &self.host_functions,
+                    &net,
+                    &self.async_inbox,
+                    &filesystem,
+                    &self.console,
+                    &self.profile,
+                    true,
+                )
+            })?;
+            let mut inbox = self.async_inbox.lock().unwrap();
+            for (record, guest_id) in ids.as_chunks::<12>().0.iter().zip(report.ids) {
+                let id = u64::from_le_bytes(record[..8].try_into()?);
+                inbox.bind_guest_id(id, guest_id);
+            }
+        }
+        Ok(())
     }
 
     /// Take the events of the entry that just halted, in order, fold them
@@ -843,6 +2167,11 @@ impl GuestConfig {
                 }
                 Event::Outcome(done @ (Yield::CallDone | Yield::CallFailed { .. })) => {
                     guest.call_in_flight = false;
+                    // A failed call's result, should a driver send one, is
+                    // not the call's.
+                    if matches!(done, Yield::CallFailed { .. }) {
+                        *self.result.lock().unwrap() = None;
+                    }
                     terminal = Some(done);
                 }
                 Event::DriverReady => guest.has_driver = true,
@@ -861,7 +2190,14 @@ impl GuestConfig {
     /// follows has the guest say again what still holds.
     fn forget(&self) {
         self.events.lock().unwrap().clear();
+        // A result from the timeline the restore discarded is not this one's,
+        // nor is the start of a character it printed.
+        *self.result.lock().unwrap() = None;
+        self.console.forget();
         *self.guest.lock().unwrap() = Guest::default();
+        // The kernel's copy of the environment is the snapshot's.
+        self.env_version
+            .store(next_env_version(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether anything can make the guest runnable again: a pending
@@ -870,35 +2206,6 @@ impl GuestConfig {
     /// could watch, will ever change its state.
     fn can_wake(&self) -> bool {
         self.next_wakeup_at().is_some() || self.net.as_ref().is_some_and(|n| n.has_waitable())
-    }
-
-    /// Park the host until the guest may be runnable again: its next timer
-    /// is due, or one of its host sockets is ready.  Waits at most `cap`,
-    /// or without limit for `None`.  Returns `false` if the cap ran out
-    /// first, or if there was nothing to wait for.
-    ///
-    /// The VM is halted throughout; the host thread sits in `poll(2)` on
-    /// the guest's sockets (a plain sleep when it has none).
-    fn wait_runnable(&self, cap: Option<Duration>) -> bool {
-        let deadline = self.next_wakeup_at();
-        let to_timer = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        let dur = match (to_timer, cap) {
-            (Some(t), Some(c)) => Some(t.min(c)),
-            (Some(t), None) => Some(t),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
-        let woke_on_io = match (dur, &self.net) {
-            (Some(d), _) if d.is_zero() => false,
-            (_, Some(net)) => net.wait_ready(dur),
-            (Some(d), None) => {
-                std::thread::sleep(d);
-                false
-            }
-            // No timer, no cap, no sockets: nothing could end the wait.
-            (None, None) => false,
-        };
-        woke_on_io || deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 
@@ -915,16 +2222,47 @@ impl GuestConfig {
 /// Used internally by [`SandboxBuilder::boot`] to auto-detect the entry
 /// point so callers don't need to set one manually.
 fn find_cpio_entry(path: &Path) -> Option<String> {
+    scan_cpio(path).entry
+}
+
+/// The runtime driver a rootfs CPIO carries (`/usr/local/bin/hl_pydriver`,
+/// …), the guest's entry point when none is named; `None` for an image
+/// that runs a program of its own.
+pub fn driver_entry(initrd: &Path) -> Option<String> {
+    find_cpio_entry(initrd)
+}
+
+/// What a single pass over a CPIO archive found.
+#[derive(Default)]
+struct CpioScan {
+    /// The driver entry point (`/usr/local/bin/hl_pydriver`), if any.
+    entry: Option<String>,
+    /// The runtime name from `etc/hluk-runtime`, if the image carries
+    /// one.  Images that share a driver binary (the `agent` image and
+    /// `python-shell` both use `hl_pywarmdriver`) write this file so
+    /// [`default_scratch_mb`] sizes them correctly; without it, the
+    /// driver-based fallback applies and the scratch hint fires when
+    /// the rootfs outgrows that.
+    runtime: Option<String>,
+}
+
+/// Scan a CPIO archive in one pass for the driver entry point and an
+/// optional runtime marker file.
+fn scan_cpio(path: &Path) -> CpioScan {
+    scan_cpio_inner(path).unwrap_or_default()
+}
+
+fn scan_cpio_inner(path: &Path) -> Option<CpioScan> {
     let mut file = File::open(path).ok()?;
     let mut header = [0u8; 110];
+    let mut entry = None;
+    let mut runtime = None;
 
     loop {
         if file.read_exact(&mut header).is_err() {
             break;
         }
 
-        // Every newc CPIO entry starts with magic "070701" (or "070702"
-        // for CRC variant).  Anything else means corrupt or non-CPIO data.
         let magic = std::str::from_utf8(&header[0..6]).ok()?;
         if magic != "070701" && magic != "070702" {
             break;
@@ -937,26 +2275,49 @@ fn find_cpio_entry(path: &Path) -> Option<String> {
         file.read_exact(&mut name_buf).ok()?;
         let name = std::str::from_utf8(&name_buf).ok()?.trim_end_matches('\0');
 
-        // "TRAILER!!!" is the standard CPIO end-of-archive marker.
         if name == "TRAILER!!!" {
             break;
         }
 
-        // Pad past filename to 4-byte boundary (CPIO alignment rule)
         let name_padding = (4 - ((110 + namesize) % 4)) % 4;
         file.seek(SeekFrom::Current(name_padding as i64)).ok()?;
 
-        if name.starts_with("usr/local/bin/hl_") || name.starts_with("usr/bin/hl_") {
-            return Some(format!("/{name}"));
+        if entry.is_none()
+            && (name.starts_with("usr/local/bin/hl_") || name.starts_with("usr/bin/hl_"))
+        {
+            entry = Some(format!("/{name}"));
         }
 
-        // Skip file data + padding to 4-byte boundary
+        // A rootfs may carry its runtime name so scratch memory can be
+        // sized even when the driver binary is shared between images.
+        if runtime.is_none() && name == "etc/hluk-runtime" && filesize < 64 {
+            let mut buf = vec![0u8; filesize as usize];
+            if file.read_exact(&mut buf).is_ok() {
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        runtime = Some(s.to_string());
+                    }
+                }
+                let data_padding = (4 - (filesize % 4)) % 4;
+                file.seek(SeekFrom::Current(data_padding as i64)).ok()?;
+                if entry.is_some() {
+                    break;
+                }
+                continue;
+            }
+        }
+
         let data_padding = (4 - (filesize % 4)) % 4;
         file.seek(SeekFrom::Current((filesize + data_padding) as i64))
             .ok()?;
+
+        if entry.is_some() && runtime.is_some() {
+            break;
+        }
     }
 
-    None
+    Some(CpioScan { entry, runtime })
 }
 
 /// Resolve the entry point: explicit value → auto-detected from initrd → None.
@@ -975,45 +2336,84 @@ fn resolve_entry(entry: &Option<String>, initrd: &Option<PathBuf>) -> Option<Str
 
 // ── Public API ─────────────────────────────────────────────────────────
 
-/// The kernel's `vfs.fstab` parameter for `mounts` (empty for none): one
+/// Mounts the kernel takes: its resume-time reconcile keeps this many
+/// (`HOSTFS_RESUME_MOUNTS_MAX` in lib/hostfs).
+pub const MOUNTS_MAX: usize = 32;
+
+/// Bytes of `vfs.fstab` entries the kernel takes: its cmdline buffer holds
+/// 4 KiB, less the program name, the entry point and the parameter's own
+/// syntax; its resume-time list buffer is larger.
+pub const FSTAB_ENTRIES_MAX: usize = 3584;
+
+/// The guest's mount table for `mounts`, as `vfs.fstab` entries: one
 /// hostfs entry per mount, whose source-device field is the mount's index
 /// (hostfs routes host calls by it) and whose options make the mount
-/// point.  The list is unquoted: entries are separated by spaces and
-/// fields by colons, so a guest path holding either would be misparsed
-/// by the kernel; such a path is refused here, where the error can say
-/// why.
-fn fstab_arg(mounts: &[Mount]) -> Result<String> {
-    let mut arg = String::new();
-    for m in mounts {
+/// point and say whether the mount answers at once (a host directory's
+/// does, a backend's may not).  A fresh guest reads them off its cmdline ([`fstab_arg`]); a
+/// restored guest fetches them through `GetMounts` on its `resume` entry.
+/// The list is unquoted: entries are separated by spaces and fields by
+/// colons, so a guest path holding either is refused here, where the
+/// error can say why.
+fn fstab_entries(mounts: &[Mount]) -> Result<String> {
+    let mut entries = String::new();
+    for (i, m) in mounts.iter().enumerate() {
         let unfit = |c: char| c.is_whitespace() || matches!(c, ':' | '[' | ']');
         if !m.guest_path.starts_with('/') || m.guest_path.contains(unfit) {
             return Err(Error::MountPath {
                 guest_path: m.guest_path.clone(),
             });
         }
-    }
-    if mounts.is_empty() {
-        return Ok(arg);
-    }
-    arg.push_str(" vfs.fstab=[");
-    for (i, m) in mounts.iter().enumerate() {
         if i > 0 {
-            arg.push(' ');
+            entries.push(' ');
         }
         // Format: sdev:path:drv:flags:opts:ukopts.  flags: MNT_RDONLY is
         // 0x1.  ukopts: mkmp creates the mount point if missing.  No
         // quotes: uk_libparam does not strip them.
         let flags = if m.readonly { "0x1" } else { "0x0" };
-        write!(arg, "{i}:{}:hostfs:{flags}::mkmp", m.guest_path).unwrap();
+        // opts: a host directory answers every call at once, so the guest
+        // makes its calls for the mount without parking the calling thread
+        // (hostfs_call_int() in the kernel says what parking would risk).
+        // A backend may take its time: its mount's calls park.
+        let opts = if m.backend.is_none() { "immediate" } else { "" };
+        // Without trailing slashes, as the kernel keeps a mount point:
+        // one with them would not match its own mount on a restore.
+        let path = match m.guest_path.trim_end_matches('/') {
+            "" => "/",
+            path => path,
+        };
+        write!(entries, "{i}:{path}:hostfs:{flags}:{opts}:mkmp").unwrap();
     }
-    arg.push(']');
-    Ok(arg)
+    if mounts.len() > MOUNTS_MAX || entries.len() > FSTAB_ENTRIES_MAX {
+        return Err(Error::MountTable {
+            mounts: mounts.len(),
+            bytes: entries.len(),
+        });
+    }
+    Ok(entries)
 }
 
-/// Assemble the uninitialized sandbox and its [`GuestConfig`] from the
+/// The kernel's `vfs.fstab` cmdline parameter for `mounts` (empty for
+/// none): [`fstab_entries`] in the brackets uk_libparam expects.
+fn fstab_arg(mounts: &[Mount]) -> Result<String> {
+    let entries = fstab_entries(mounts)?;
+    if entries.is_empty() {
+        return Ok(entries);
+    }
+    Ok(format!(" vfs.fstab=[{entries}]"))
+}
+
+/// MiB to bytes, saturating: a size that overflows is larger than any
+/// hyperlight accepts, so it is rejected as too big, against the maximum
+/// memory size.
+fn mb_to_bytes(mb: usize) -> usize {
+    mb.saturating_mul(MIB)
+}
+
+/// Assemble a VM builder and its [`GuestConfig`] from the
 /// pieces a [`SandboxBuilder`] gathered.  `kernel` is `None` for the
 /// embedded [`KERNEL`], `Some` for an external one; `initrd` is `None`
 /// for a self-contained kernel that carries its own workload.
+#[allow(clippy::too_many_arguments)]
 fn assemble_sandbox(
     kernel: &Option<PathBuf>,
     initrd: &Option<PathBuf>,
@@ -1022,74 +2422,97 @@ fn assemble_sandbox(
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
-) -> Result<(UninitializedSandbox, GuestConfig)> {
-    let guest_binary = match kernel {
+    listen_redirect: Option<IpAddr>,
+    host_functions: HostFunctionTable,
+    guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    console: Console,
+) -> Result<(VmBuilder, GuestConfig, HostFunctions)> {
+    let builder = match kernel {
         Some(path) => {
             info!(path = %path.display(), "booting external kernel (advanced)");
-            GuestBinary::FilePath(path.clone())
+            VmBuilder::from_file(path)
         }
-        None => GuestBinary::Buffer(KERNEL.to_vec()),
+        None => VmBuilder::from_bytes(KERNEL),
     };
-    assemble_sandbox_from_binary(
-        guest_binary,
+    assemble_sandbox_from_builder(
+        builder,
         initrd,
         entry,
         scratch_mb,
         mounts,
         network,
         listen_ports,
+        listen_redirect,
+        host_functions,
+        guest_log_level,
+        console,
     )
 }
 
 fn assemble_sandbox_with_embedded_kernel(
-    embedded_kernel: &[u8],
+    embedded_kernel: &'static [u8],
     initrd: &Option<PathBuf>,
     entry: &Option<String>,
     scratch_mb: usize,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
-) -> Result<(UninitializedSandbox, GuestConfig)> {
-    assemble_sandbox_from_binary(
-        GuestBinary::Buffer(embedded_kernel.to_vec()),
+) -> Result<(VmBuilder, GuestConfig, HostFunctions)> {
+    assemble_sandbox_from_builder(
+        VmBuilder::from_bytes(embedded_kernel),
         initrd,
         entry,
         scratch_mb,
         mounts,
         network,
         listen_ports,
+        None,
+        HostFunctionTable::default(),
+        None,
+        Console::new(usize::MAX, true, false),
     )
 }
 
-fn assemble_sandbox_from_binary(
-    guest_binary: GuestBinary,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "combines upstream host configuration with the selected embedded kernel"
+)]
+fn assemble_sandbox_from_builder(
+    mut builder: VmBuilder,
     initrd: &Option<PathBuf>,
     entry: &Option<String>,
     scratch_mb: usize,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
-) -> Result<(UninitializedSandbox, GuestConfig)> {
-    let scratch_size = scratch_mb * 1024 * 1024;
-    let mut cfg = SandboxConfiguration::default();
-    cfg.set_scratch_size(scratch_size);
-    cfg.set_heap_size(HEAP_SIZE);
-
-    cfg.set_input_data_size(IO_STACK_SIZE);
-    cfg.set_output_data_size(IO_STACK_SIZE);
+    listen_redirect: Option<IpAddr>,
+    host_functions: HostFunctionTable,
+    guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    console: Console,
+) -> Result<(VmBuilder, GuestConfig, HostFunctions)> {
+    let scratch_size = mb_to_bytes(scratch_mb);
+    info!(scratch_mb, "guest memory");
+    builder = apply_transport(builder.scratch_size(scratch_size));
+    if let Some(level) = guest_log_level {
+        builder = builder.guest_log_level(level);
+    }
 
     // Permit the guest to touch the MSRs the Unikraft kernel programs
-    apply_guest_msrs(&mut cfg)?;
-
-    let mut usandbox = UninitializedSandbox::new(guest_binary, Some(cfg))?;
+    builder = apply_guest_msrs(builder)?;
 
     let (initrd_base, initrd_size) = if let Some(path) = initrd {
-        let size = usandbox.map_file_cow(path, INITRD_MAP_BASE)?;
+        // The builder maps the file when it builds the sandbox, and the
+        // guest is told the size now: the file's, in host pages, as the
+        // mapping covers it.  A file it cannot map fails the build, as
+        // mapping it here did.
+        builder = builder.mapped_file_cow(path, INITRD_MAP_BASE);
+        let page = page_size::get() as u64;
+        let size = std::fs::metadata(path).map_or(0, |m| m.len().div_ceil(page) * page);
         info!(
             path = %path.display(),
             size,
             gpa = format_args!("{INITRD_MAP_BASE:#x}"),
-            "mapped initrd",
+            "initrd to map at boot",
         );
         (INITRD_MAP_BASE, size)
     } else {
@@ -1126,19 +2549,23 @@ fn assemble_sandbox_from_binary(
 
     let config = GuestConfig::new(
         cmdline,
-        scratch_size,
+        Some(scratch_size),
         initrd_base,
         initrd_size,
         mounts,
         network,
         listen_ports,
-    );
+        listen_redirect,
+    )
+    .with_host_functions(host_functions)
+    .with_console(console);
 
-    config.register(&mut usandbox)?;
+    let mut host_funcs = HostFunctions::default();
+    config.register(&mut host_funcs)?;
 
     debug!(cmdline = %config.cmdline, "sandbox created");
 
-    Ok((usandbox, config))
+    Ok((builder, config, host_funcs))
 }
 
 /// Builds and boots a sandbox.
@@ -1156,14 +2583,17 @@ fn assemble_sandbox_from_binary(
 /// ```no_run
 /// use hyperlight_unikraft::{SandboxBuilder, Mount, NetworkPolicy};
 ///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> hyperlight_unikraft::Result<()> {
 /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
 ///     .scratch_mb(256)
 ///     .mount(Mount::ro("/data", "/mnt/data"))
 ///     .network(NetworkPolicy::AllowAll)
 ///     .env("GREETING", "hi")
 ///     .boot()?;
-/// sandbox.run("import os; print(os.environ['GREETING'])")?;
-/// # Ok::<(), hyperlight_unikraft::Error>(())
+/// sandbox.run("import os; print(os.environ['GREETING'])").await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct SandboxBuilder {
     kernel: Option<PathBuf>,
@@ -1178,8 +2608,24 @@ pub struct SandboxBuilder {
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
     broker_runtime: Option<broker_runtime::BrokerRuntime>,
+    listen_redirect: Option<IpAddr>,
     env_vars: Vec<(String, String)>,
+    resolv_conf: Option<String>,
+    host_functions: std::collections::BTreeMap<String, RegisteredHostFunction>,
+    profile: Option<bool>,
+    output_limit: usize,
+    echo_output: bool,
+    console_terminal: bool,
+    guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    on_interrupt_handle: Option<InterruptHandleHook>,
 }
+
+// A builder is made on one thread and booted on another, or shared before
+// the boot.
+const _: () = {
+    fn send_sync<T: Send + Sync>() {}
+    let _ = send_sync::<SandboxBuilder>;
+};
 
 impl SandboxBuilder {
     /// A builder with no source and every setting at its default.
@@ -1194,7 +2640,16 @@ impl SandboxBuilder {
             network: None,
             listen_ports: None,
             broker_runtime: None,
+            listen_redirect: None,
             env_vars: Vec::new(),
+            resolv_conf: None,
+            host_functions: std::collections::BTreeMap::new(),
+            profile: None,
+            output_limit: usize::MAX,
+            echo_output: true,
+            console_terminal: false,
+            guest_log_level: None,
+            on_interrupt_handle: None,
         }
     }
 
@@ -1208,12 +2663,12 @@ impl SandboxBuilder {
     }
 
     /// Boot an external kernel that carries its own workload — a native
-    /// app-in-kernel build, or a locally built `elfloader_hyperlight-x86_64`
+    /// app-in-kernel build, or a locally built `elfloader_hyperlight-<arch>`
     /// for kernel development.
     ///
     /// **Advanced.** The embedded kernel is the only combination this crate is
     /// tested against; an external kernel must match the ABI the host expects
-    /// (PEB layout, load/base address, and the host-function set the drivers
+    /// (entry ABI, load/base address, and the host-function set the drivers
     /// rely on) or the guest faults at boot.  Add an [`initrd`](Self::initrd)
     /// if the external kernel also wants a rootfs.
     pub fn from_kernel(path: impl Into<PathBuf>) -> Self {
@@ -1229,14 +2684,18 @@ impl SandboxBuilder {
     ///
     /// The guest re-establishes its own host sockets on its first step: a
     /// listener is bound again (its port must be in this sandbox's
-    /// [`listen_ports`](Self::listen_ports)), and connections whose peers
+    /// [`listen_ports`](Self::listen_ports); under
+    /// [`redirect_listeners`](Self::redirect_listeners), on a new port of
+    /// the host's), and connections whose peers
     /// died with the old host read as closed.  Nothing needs to be saved
     /// beside the snapshot.
     ///
-    /// **Mounts must match.** The guest kernel's fstab entries are baked into
-    /// the snapshot; re-supply the same [`mount`](Self::mount)s the snapshot
-    /// was saved with so the host side serves them.  Missing or different
-    /// mounts cause guest I/O errors.
+    /// The [`mount`](Self::mount)s given here are the restored guest's: on
+    /// its `resume` entry the kernel makes its mount table match them, so a
+    /// snapshot saved without mounts serves any mount set.
+    ///
+    /// The sandbox gets the snapshot's scratch size: `mb` for a snapshot
+    /// from [`AppSandbox::snapshot_with_scratch_mb`].
     pub fn from_snapshot(snapshot: Arc<Snapshot>) -> Self {
         Self {
             snapshot: Some(snapshot),
@@ -1245,7 +2704,7 @@ impl SandboxBuilder {
     }
 
     /// [`from_snapshot`](Self::from_snapshot) with the snapshot read from
-    /// `dir`, where [`AppSandbox::snapshot_to`] wrote it.
+    /// `dir`, where [`AppSandbox::snapshot_to`] or [`save_snapshot`] wrote it.
     pub fn from_snapshot_dir(dir: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::from_snapshot(load_snapshot(dir)?))
     }
@@ -1269,7 +2728,8 @@ impl SandboxBuilder {
         self
     }
 
-    /// Scratch memory in MiB (default [`DEFAULT_SCRATCH_MB`]).
+    /// Scratch memory in MiB.  Without it, [`default_scratch_mb`] of the
+    /// initrd, or [`DEFAULT_SCRATCH_MB`] for a kernel with none.
     pub fn scratch_mb(mut self, mb: usize) -> Self {
         self.scratch_mb = Some(mb);
         self
@@ -1293,7 +2753,9 @@ impl SandboxBuilder {
         self
     }
 
-    /// Ports the guest may bind for inbound connections (requires a network policy).
+    /// Ports the guest may bind for inbound connections.  Without a
+    /// [`network`](Self::network) policy the guest can only serve on them:
+    /// it may open no connection of its own.
     pub fn listen_ports(mut self, ports: ListenPorts) -> Self {
         self.listen_ports = Some(ports);
         self
@@ -1307,9 +2769,250 @@ impl SandboxBuilder {
         self
     }
 
+    /// Bind the guest's TCP listeners at `ip`, on ports the host picks,
+    /// whatever address and port the guest asks for: a guest that binds
+    /// `0.0.0.0:80` is reachable at `ip` only, and two sandboxes restored
+    /// from one snapshot each get a port of their own.
+    /// [`AppSandbox::listen_addr`] says where the guest's port is.  The
+    /// guest still sees the address it bound (`getsockname`), for the
+    /// listener and the connections it accepts, and its port must still
+    /// be in [`listen_ports`](Self::listen_ports).  Applies only with a
+    /// [`network`](Self::network) policy or listen ports.
+    ///
+    /// The host cannot tell a listener from a client choosing its source
+    /// address before `listen` or `connect`, so a stream socket bound to a
+    /// port of the guest's choosing is bound at `listen` (at `ip`) or at
+    /// `connect` (where the guest asked); two may not have one guest port
+    /// (`EADDRINUSE`).  One bound to port 0 is bound at `ip` at once, so
+    /// the guest can ask which port it got before it listens, and is known
+    /// by that port; a connect from it comes from `ip`.  Datagram sockets
+    /// are bound where the guest asks.
+    ///
+    /// An IPv4 `ip` serves the guest's IPv6 sockets as its IPv4-mapped
+    /// form; an IPv6 one serves IPv4 sockets only if it has an IPv4
+    /// counterpart (IPv4-mapped, `::1` or `::`), and their `listen` fails
+    /// with `EAFNOSUPPORT` otherwise.
+    ///
+    /// ```no_run
+    /// # use std::net::Ipv4Addr;
+    /// # use hyperlight_unikraft::{ListenPorts, SandboxBuilder};
+    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    ///     .listen_ports(ListenPorts::from_ports([8080]))
+    ///     .redirect_listeners(Ipv4Addr::LOCALHOST)
+    ///     .boot()?;
+    /// sandbox.submit("import socket; s = socket.socket(); s.bind(('0.0.0.0', 8080)); s.listen(); s.accept()")?;
+    /// // 127.0.0.1 and a port of the host's.
+    /// let addr = sandbox.listen_addr(8080).expect("the guest listens on 8080");
+    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// ```
+    pub fn redirect_listeners(mut self, ip: impl Into<IpAddr>) -> Self {
+        self.listen_redirect = Some(ip.into());
+        self
+    }
+
     /// Set a guest environment variable (repeatable).
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env_vars.push((key.into(), value.into()));
+        self
+    }
+
+    /// The guest's `/etc/resolv.conf`: the kernel writes `content` there at
+    /// boot, and again on a restore, so a snapshot resolves names where it
+    /// now runs rather than where it was taken.  Without this the rootfs's
+    /// own file stands.  `options single-request` is added unless present,
+    /// since parallel A and AAAA queries do not work through the socket
+    /// layer.
+    pub fn resolv_conf(mut self, content: impl Into<String>) -> Self {
+        self.resolv_conf = Some(content.into());
+        self
+    }
+
+    /// Profile where this sandbox's time goes, host side: each VM entry
+    /// split into guest and host function time, each host function, and
+    /// Hyperlight's boot and restore.  [`AppSandbox::profile`] reports it.
+    /// Also on with `HLUK_PROFILE=1`; `profile(false)` overrides that.
+    pub fn profile(mut self, on: bool) -> Self {
+        self.profile = Some(on);
+        self
+    }
+
+    /// Offer the guest a function of the host's, by name: the way to give
+    /// code in the sandbox one capability rather than a directory or the
+    /// network.  It takes the guest's argument text and returns its result
+    /// text, or an error message the guest raises; the drivers pass JSON.
+    /// JavaScript calls it as `host.call(name, ...args)` (quickjs, node),
+    /// and in quickjs `a.b` is also the export `b` of the module `host:a`;
+    /// Python as `hyperlight.call(name, *args)` or `hyperlight.host.a.b()`
+    /// (python, python-shell, agent); C# as `Host.Call(name, args)`
+    /// (dotnet-jit); Java as `Host.call(name, args)` (java); PHP as
+    /// `Hyperlight\call($name, ...$args)` (php); the wasmtime image
+    /// satisfies a module's or a component's import `a.b` with it.
+    ///
+    /// ```no_run
+    /// # use hyperlight_unikraft::SandboxBuilder;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
+    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/quickjs.cpio")
+    ///     .host_function("math.add", |args| {
+    ///         let [a, b]: [f64; 2] = serde_json::from_str(args).map_err(|e| e.to_string())?;
+    ///         Ok((a + b).to_string())
+    ///     })
+    ///     .boot()?;
+    /// sandbox.run("import { add } from 'host:math'; console.log(add(2, 3))").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Registered with the sandbox, not the guest, so a guest restored from
+    /// a snapshot calls the functions of the builder that restores it.
+    /// Calls use the same batching and completion path as async handlers.
+    /// The callback runs lazily on the driving executor, outside VM entry;
+    /// keep it short and nonblocking. For blocking work, register an async
+    /// handler that explicitly offloads to a blocking pool.
+    pub fn host_function<F>(mut self, name: impl Into<String>, function: F) -> Self
+    where
+        F: Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+    {
+        self.host_functions.insert(
+            name.into(),
+            RegisteredHostFunction::Sync(Arc::new(function)),
+        );
+        self
+    }
+
+    /// Register a host function whose work runs outside the VM entry.
+    ///
+    /// Arguments and results have the same JSON convention as
+    /// [`host_function`](Self::host_function). Only the calling guest
+    /// thread parks. Await [`AppSandbox::run`] or
+    /// [`AppSandbox::step`] to drive its future. The factory is
+    /// invoked lazily by the executor, so it may construct Tokio timers.
+    /// Sync and async registrations share a namespace; the last wins.
+    /// Restoring a pending-call snapshot interrupts unfinished calls with
+    /// EINTR; the host never invokes their factories again automatically.
+    ///
+    /// ```no_run
+    /// use hyperlight_unikraft::SandboxBuilder;
+    /// #[tokio::main(flavor = "current_thread")]
+    /// async fn main() -> hyperlight_unikraft::Result<()> {
+    ///     let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    ///         .async_host_function("later", |args| async move {
+    ///             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    ///             Ok(args)
+    ///         })
+    ///         .boot()?;
+    ///     sandbox.run("import hyperlight; hyperlight.call('later', 42)").await
+    /// }
+    /// ```
+    pub fn async_host_function<F, Fut>(mut self, name: impl Into<String>, function: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
+    {
+        self.host_functions.insert(
+            name.into(),
+            RegisteredHostFunction::Async(closure_handler(function)),
+        );
+        self
+    }
+
+    /// Keep at most `bytes` of the guest's output for
+    /// [`drain_output`](AppSandbox::drain_output) between drains, and at
+    /// most `bytes` of its standard error for
+    /// [`drain_stderr`](AppSandbox::drain_stderr).  The host keeps the
+    /// beginning, cut between characters, and counts what it leaves out
+    /// ([`take_output`](AppSandbox::take_output)); the guest carries on,
+    /// told its writes succeeded.  Unlimited by default; `0` keeps nothing.
+    ///
+    /// Enforced on the host, so no guest code gets past it, and the same
+    /// for a fresh guest and a restored one.  What the guest prints while it
+    /// boots counts toward the first drain; drain after every call to give
+    /// each its own budget.  It bounds what the host keeps, not the echo:
+    /// all of it still reaches this process's stdout and stderr unless
+    /// [`echo_output(false)`](Self::echo_output).
+    ///
+    /// ```no_run
+    /// # use hyperlight_unikraft::SandboxBuilder;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
+    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    ///     .output_limit(1 << 20)
+    ///     .echo_output(false)
+    ///     .boot()?;
+    /// sandbox.drain_output(); // the boot's
+    /// sandbox.run("print('x' * (2 << 20))").await?;
+    /// let output = sandbox.take_output();
+    /// assert_eq!(output.text.len(), 1 << 20);
+    /// assert!(output.truncated());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn output_limit(mut self, bytes: usize) -> Self {
+        self.output_limit = bytes;
+        self
+    }
+
+    /// Whether the guest's output also goes to this process's stdout, and
+    /// its standard error to this process's stderr, as it is written.  On by
+    /// default; off, the output is only captured, up to
+    /// [`output_limit`](Self::output_limit).
+    pub fn echo_output(mut self, on: bool) -> Self {
+        self.echo_output = on;
+        self
+    }
+
+    /// Whether the guest may see its console as a terminal from the start
+    /// (see [`AppSandbox::console_terminal`]); off by default.
+    pub fn console_terminal(mut self, on: bool) -> Self {
+        self.console_terminal = on;
+        self
+    }
+
+    /// The most verbose of the guest kernel's messages it sends to the
+    /// host's log: Hyperlight's guest log, which the host logs through
+    /// `tracing` as target `hyperlight_guest`, apart from the guest's
+    /// output.  Unset, a fresh guest takes Hyperlight's default (from
+    /// `RUST_LOG`, else errors), and a restored one keeps its snapshot's.
+    pub fn guest_log_level(mut self, level: tracing::level_filters::LevelFilter) -> Self {
+        self.guest_log_level = Some(level);
+        self
+    }
+
+    /// Hand `f` the sandbox's interrupt handle (the one
+    /// [`AppSandbox::interrupt_handle`] returns) as soon as the sandbox
+    /// exists, before [`boot`](Self::boot) returns.  From a snapshot, that
+    /// is before the `resume` entry, so a guest that spins there can be
+    /// stopped: a kill that cancels the entry fails `boot` with
+    /// `Error::Hyperlight(ExecutionCanceledByHost)` and frees the sandbox.
+    /// A kill that races the end of the entry can lose: the guest halts as
+    /// the kill lands, whatever `kill` returned, and `boot` succeeds.  A
+    /// fresh guest boots inside Hyperlight's `evolve`, before there is a
+    /// handle, so there `f` gets it after the boot, with no entry left to
+    /// come; `boot` can still fail after it ([`Error::GuestSilent`], say),
+    /// and the handle then belongs to a sandbox that is gone, where `kill`
+    /// does nothing and returns `false`.  If `boot` fails before the
+    /// sandbox exists ([`Error::HostFunctionName`] or
+    /// [`Error::SnapshotSettings`], say, or a snapshot Hyperlight cannot
+    /// make a sandbox from, or a fresh guest whose `evolve` fails), `f` is
+    /// never called, only dropped: a channel it would send on disconnects.
+    ///
+    /// `f` runs on `boot`'s thread, before any entry still to come: it
+    /// should not block, as `boot` waits for it, and a panic in it unwinds
+    /// out of `boot`.  Kill from another thread.  A kill counts only once
+    /// Hyperlight has started the guest call, which clears earlier kills
+    /// as it begins, so one made earlier, in `f` say, is dropped.  A kill
+    /// after the call has started but while the vCPU is not running
+    /// (before it enters the guest, or during a host function call) has
+    /// nothing to signal, so `kill` returns `false`, yet the call is
+    /// cancelled when the vCPU next runs, if it does.  So keep killing
+    /// until `kill` returns `true` or `boot` returns, then stop the killer,
+    /// and wait for it, before the sandbox's next guest call: a late kill
+    /// would cancel that call.
+    pub fn on_interrupt_handle<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(Arc<dyn hyperlight_host::hypervisor::InterruptHandle>) + Send + 'static,
+    {
+        self.on_interrupt_handle = Some(Mutex::new(Box::new(f)));
         self
     }
 
@@ -1319,6 +3022,8 @@ impl SandboxBuilder {
     /// A fresh guest ([`from_initrd`](Self::from_initrd) /
     /// [`from_kernel`](Self::from_kernel)) is evolved (booted); a
     /// [`from_snapshot`](Self::from_snapshot) source is restored.
+    /// The entry itself needs no executor. Host calls queued during boot
+    /// or resume are driven by subsequent async driving methods.
     pub fn boot(self) -> Result<AppSandbox> {
         let Self {
             kernel,
@@ -1330,8 +3035,26 @@ impl SandboxBuilder {
             network,
             listen_ports,
             broker_runtime,
+            listen_redirect,
             env_vars,
+            resolv_conf,
+            host_functions,
+            profile,
+            output_limit,
+            echo_output,
+            console_terminal,
+            guest_log_level,
+            on_interrupt_handle,
         } = self;
+        // The empty name asks for the list of functions, one per line, so
+        // neither it nor a line break can be in a function's name.
+        if let Some(name) = host_functions
+            .keys()
+            .find(|n| n.is_empty() || n.contains(['\n', '\r']))
+        {
+            return Err(Error::HostFunctionName { name: name.clone() });
+        }
+        let host_functions: HostFunctionTable = Arc::new(host_functions);
 
         let restored = snapshot.is_some();
         if restored
@@ -1343,42 +3066,116 @@ impl SandboxBuilder {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        // A guest that may reach only some names must still be able to ask
+        // the resolver it was given.
+        if let (Some(rc), Some(policy)) = (&resolv_conf, &network) {
+            policy.exempt_resolvers(net_policy::resolv_conf_nameservers(rc));
+        }
         let (sandbox, cfg) = match snapshot {
             Some(snapshot) => {
-                let (sandbox, cfg) =
-                    restore_snapshot(snapshot, mounts, network, listen_ports, broker_runtime)?;
-                cfg.set_env_vars(&env_refs);
-                (sandbox, cfg)
-            }
-            None => {
-                let (mut usandbox, mut cfg) = assemble_sandbox(
-                    &kernel,
-                    &initrd,
-                    &entry,
-                    scratch_mb.unwrap_or(DEFAULT_SCRATCH_MB),
+                let started = Instant::now();
+                let (sandbox, cfg) = restore_snapshot(
+                    snapshot,
                     mounts,
                     network,
                     listen_ports,
+                    listen_redirect,
+                    host_functions,
+                    guest_log_level,
+                    Console::new(output_limit, echo_output, console_terminal),
+                    broker_runtime,
+                )?;
+                if let Some(on) = profile {
+                    cfg.profile.set_enabled(on);
+                }
+                cfg.profile
+                    .record("boot: sandbox from snapshot", started.elapsed());
+                cfg.set_env_vars(&env_refs);
+                // Read by the resume entry below, which rewrites the file.
+                if let Some(rc) = &resolv_conf {
+                    cfg.set_resolv_conf(rc);
+                }
+                (sandbox, cfg)
+            }
+            None => {
+                // Scan the initrd once for the driver entry point and
+                // the optional runtime marker; the result sizes the
+                // scratch memory and resolves the entry so
+                // `assemble_sandbox` does not scan a second time.
+                let scan = if scratch_mb.is_none() || entry.is_none() {
+                    initrd.as_deref().map(scan_cpio).unwrap_or_default()
+                } else {
+                    CpioScan::default()
+                };
+                let scratch = scratch_mb.unwrap_or_else(|| {
+                    scan.runtime
+                        .as_deref()
+                        .and_then(runtime_scratch_mb)
+                        .or_else(|| {
+                            scan.entry
+                                .as_deref()
+                                .and_then(|p| p.rsplit('/').next())
+                                .and_then(driver_scratch_mb)
+                        })
+                        .unwrap_or(DEFAULT_SCRATCH_MB)
+                });
+                let entry = entry.or_else(|| {
+                    if let Some(ref d) = scan.entry {
+                        info!(entry = %d, "auto-detected driver entry point");
+                    }
+                    scan.entry
+                });
+                let (builder, mut cfg, mut host_functions) = assemble_sandbox(
+                    &kernel,
+                    &initrd,
+                    &entry,
+                    scratch,
+                    mounts,
+                    network,
+                    listen_ports,
+                    listen_redirect,
+                    host_functions,
+                    guest_log_level,
+                    Console::new(output_limit, echo_output, console_terminal),
                 )?;
                 cfg.broker_runtime = broker_runtime;
                 if let Some(runtime) = &cfg.broker_runtime {
                     runtime.reset_for_fresh_vm()?;
                 }
                 GuestConfig::register_broker_host_functions(
-                    &mut usandbox,
+                    &mut host_functions,
                     cfg.broker_runtime.as_ref(),
                 )?;
+                let builder = builder.host_functions(host_functions);
                 // Before the boot: the kernel fetches the environment once
                 // on its way to main(), so an entry-point program starts
                 // with these; a driver refreshes them on every call anyway.
                 cfg.set_env_vars(&env_refs);
-                let sandbox = match usandbox.evolve() {
+                // Likewise fetched once the rootfs is mounted, before main().
+                if let Some(rc) = &resolv_conf {
+                    cfg.set_resolv_conf(rc);
+                }
+                if let Some(on) = profile {
+                    cfg.profile.set_enabled(on);
+                }
+                let sandbox = match cfg
+                    .profile
+                    .time("boot: evolve (cold boot)", || builder.build())
+                {
                     Ok(sandbox) => sandbox,
                     Err(e) => {
-                        // The guest's last words are the diagnosis.
-                        let output = cfg.drain_output();
-                        if !output.is_empty() {
-                            tracing::error!(%output, "guest console output before the boot failure");
+                        // The guest's output is the diagnosis: all of it, a
+                        // character cut short included, or under a limit its
+                        // beginning and how much is missing.  The kernel's
+                        // own messages were logged as they came.
+                        cfg.console.finish();
+                        let output = cfg.take_output();
+                        if !output.text.is_empty() || output.truncated() {
+                            tracing::error!(
+                                output = %output.text,
+                                omitted = output.omitted,
+                                "guest console output before the boot failure"
+                            );
                         }
                         return Err(e.into());
                     }
@@ -1386,6 +3183,14 @@ impl SandboxBuilder {
                 (sandbox, cfg)
             }
         };
+        // The earliest the handle exists.  No guest code has run in a
+        // restored sandbox yet, and its resume entry below is the first; a
+        // fresh guest booted inside evolve, and boot enters it no more.
+        if let Some(f) = on_interrupt_handle {
+            // Never poisoned: never locked.
+            let f = f.into_inner().unwrap_or_else(|e| e.into_inner());
+            f(sandbox.interrupt_handle());
+        }
 
         // A fresh guest has spoken during boot: a step-model kernel reports
         // boot complete, and a process that ran to completion meanwhile (a
@@ -1412,9 +3217,46 @@ impl SandboxBuilder {
             // it: the kernel reseeds its CSPRNG and re-establishes the
             // guest's host sockets (see `resume`).
             app.resume()?;
+        } else {
+            app.mark_clean()?;
         }
+        app.check_async_support()?;
         Ok(app)
     }
+}
+
+/// Whether a `resolv.conf` line is an `options` line carrying the
+/// `single-request` option itself: as a token, so `single-request-reopen`
+/// (another option) does not count, and not in a comment.
+fn options_line_has_single_request(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("options")
+        && line
+            .split_whitespace()
+            .skip(1)
+            .any(|t| t == "single-request")
+}
+
+/// `content` with `options single-request` in it: on its own options line if
+/// it has one, else on a new line.  Empty content stays empty (the rootfs's
+/// file stands).  glibc's parallel A and AAAA queries do not work through
+/// the socket layer, and the option makes them sequential.
+fn with_single_request(content: &str) -> String {
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    if !lines.is_empty() && !lines.iter().any(|l| options_line_has_single_request(l)) {
+        match lines
+            .iter_mut()
+            .find(|l| l.trim_start().starts_with("options"))
+        {
+            Some(options) => options.push_str(" single-request"),
+            None => lines.push("options single-request".into()),
+        }
+    }
+    let mut s = lines.join("\n");
+    if !s.is_empty() {
+        s.push('\n');
+    }
+    s
 }
 
 /// What to execute in the guest.
@@ -1436,6 +3278,18 @@ pub enum Exec {
     /// `/entrypoint`, …). Dispatched at the same point as any other `Exec`, so
     /// it works identically on a fresh boot or a restored snapshot.
     Guest(String),
+    /// Call the function `function` the guest has defined, with `input`,
+    /// for its result: in the quickjs and node images a global function,
+    /// in the python ones a function of `__main__`, in dotnet-jit a public
+    /// static method, in java a static method, in php a callable
+    /// (`greet`, `Handlers::greet`), called with `input` parsed
+    /// as JSON and its return
+    /// value (awaited) serialized back; in the wasmtime image an export of
+    /// the module or component the guest has loaded, `input` a JSON array
+    /// of its arguments.  Other images fail the call.  [`AppSandbox::call`] waits for the result;
+    /// [`AppSandbox::take_result`] collects it after a
+    /// [`submit`](AppSandbox::submit).
+    Call { function: String, input: String },
 }
 
 impl From<&str> for Exec {
@@ -1486,7 +3340,7 @@ impl From<String> for Exec {
 /// bring it back.  Dropping the sandbox tears
 /// the VM down and releases every host socket it held.
 pub struct AppSandbox {
-    sandbox: MultiUseSandbox,
+    sandbox: Sandbox,
     config: GuestConfig,
     /// The [`Yield::Exited`] the guest process ended with, once it has;
     /// every later step reports it again.
@@ -1498,88 +3352,227 @@ pub struct AppSandbox {
     restore_poisoned: bool,
 }
 
-impl AppSandbox {
-    fn ensure_usable(&self) -> Result<()> {
-        if self.restore_poisoned {
-            Err(Error::RestorePoisoned)
-        } else {
-            Ok(())
+struct AsyncDriveDropGuard<'a> {
+    sandbox: &'a mut AppSandbox,
+    finished: bool,
+}
+
+impl Drop for AsyncDriveDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.sandbox.config.async_poisoned = true;
+            self.sandbox.config.async_calls.clear();
+            self.sandbox.config.console.finish();
+            tracing::warn!("unfinished async drive dropped; sandbox poisoned (restore to recover)");
         }
     }
+}
 
-    /// Execute code or a script file in the guest and wait for it to finish.
+impl AppSandbox {
+    fn check_ready(&self) -> Result<()> {
+        if self.restore_poisoned {
+            return Err(Error::RestorePoisoned);
+        }
+        if self.sandbox.status().is_unrecoverable() {
+            return Err(HyperlightError::UnrecoverableSandbox.into());
+        }
+        if self.config.async_poisoned
+            || self.sandbox.status().is_poisoned()
+            || self
+                .config
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(HyperlightError::PoisonedSandbox.into());
+        }
+
+        Ok(())
+    }
+
+    fn check_async_support(&self) -> Result<()> {
+        if !self.config.host_functions.is_empty()
+            && !self.config.async_inbox.lock().unwrap().negotiated
+        {
+            return Err(Error::AsyncHostCallsUnsupported);
+        }
+        Ok(())
+    }
+
+    /// Execute a call while driving async host functions, timers and I/O.
     ///
-    /// Accepts inline code (`"print('hi')"`), a file path
-    /// (`Exec::File("hello.py".into())`) or a guest command
-    /// ([`Exec::Guest`]).  The call is served by the guest's driver on its
-    /// own thread; meanwhile the host parks on the guest's timers and
-    /// sockets, costing no CPU, until the driver reports the call done.
+    /// Accepts inline code, a script file or a guest command (see [`Exec`]).
+    /// Submits the call and awaits [`step`](Self::step) until it finishes.
+    /// Errors if the guest has no driver ([`Error::NoDriver`]), its call fails
+    /// ([`Error::CallFailed`]), it exits before returning ([`Error::GuestExited`]),
+    /// or nothing can wake a guest that still owes a result ([`Error::Deadlocked`]).
     ///
-    /// ```no_run
-    /// # use hyperlight_unikraft::SandboxBuilder;
-    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio").boot()?;
-    /// sandbox.run("import time; time.sleep(2); print('later')")?;  // ~2 s, VM halted meanwhile
-    /// assert!(sandbox.drain_output().contains("later"));
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
-    /// ```
-    ///
-    /// Errors if the guest has no driver ([`Error::NoDriver`]), if the
-    /// driver reports the call failed ([`Error::CallFailed`], an uncaught
-    /// exception say), if the guest exits before the call returns
-    /// ([`Error::GuestExited`]), or if the guest deadlocks
-    /// ([`Error::Deadlocked`]): every thread blocked, no timer pending and
-    /// no host socket that could wake it.
-    pub fn run(&mut self, exec: impl Into<Exec>) -> Result<()> {
+    /// Requires a Tokio runtime with time and I/O enabled. Dropping the future
+    /// after it starts but before it completes poisons the sandbox and
+    /// drops its pending host calls. Restore a snapshot to recover.
+    /// VM entries remain synchronous; an executor timeout cannot interrupt
+    /// a CPU-bound guest. Use [`interrupt_handle`](Self::interrupt_handle).
+    pub async fn run(&mut self, exec: impl Into<Exec>) -> Result<()> {
         self.submit(exec)?;
         loop {
-            match self.step_with(None)? {
+            match self.step().await? {
                 Yield::CallDone => return Ok(()),
                 Yield::CallFailed { status } => return Err(Error::CallFailed { status }),
                 Yield::Exited { status } => return Err(Error::GuestExited { status }),
-                Yield::Blocked { .. } => {}
+                Yield::Blocked { .. } => tokio::task::yield_now().await,
             }
         }
     }
 
-    /// Keep the guest running until its process exits, and return its exit
-    /// status.
+    /// Call a function the guest has defined and await its UTF-8 result.
     ///
-    /// For an entry-point workload, where the program is the guest's PID 1
-    /// and there is nothing to dispatch:
+    /// Load the handler with [`run`](Self::run) or from a warm snapshot.
+    /// See [`Exec::Call`] for each image's function and input conventions.
+    /// Runtime requirements, errors and cancellation are as for `run`;
+    /// a non-UTF-8 result returns [`Error::ResultNotText`].
     ///
     /// ```no_run
-    /// # use hyperlight_unikraft::{ListenPorts, NetworkPolicy, SandboxBuilder};
-    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/counter.cpio")
-    ///     .entry("/bin/server --port 80")
-    ///     .network(NetworkPolicy::AllowAll)
-    ///     .listen_ports(ListenPorts::from_ports([80]))
-    ///     .boot()?;                 // returns at the server's first accept()
-    /// let status = sandbox.join()?; // returns when the server process exits
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # use hyperlight_unikraft::SandboxBuilder;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
+    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/quickjs.cpio").boot()?;
+    /// sandbox.run("function greet(event) { return { message: 'Hello, ' + event.name } }").await?;
+    /// let out = sandbox.call("greet", r#"{"name":"World"}"#).await?;
+    /// assert_eq!(out, r#"{"message":"Hello, World"}"#);
+    /// # Ok(())
+    /// # }
     /// ```
+    pub async fn call(&mut self, function: &str, input: &str) -> Result<String> {
+        self.run(Exec::Call {
+            function: function.to_string(),
+            input: input.to_string(),
+        })
+        .await?;
+        self.take_text_result()
+    }
+
+    /// Drive an entry-point image until it exits and return its status.
     ///
-    /// Errors at once on a driver image with no call in flight
-    /// ([`Error::NothingToJoin`]): a driver waiting for calls never exits
-    /// on its own, so the join could never return.  Use [`run`](Self::run)
-    /// or [`submit`](Self::submit) there.  Also errors if the guest
-    /// deadlocks ([`Error::Deadlocked`], see [`run`](Self::run)).
-    pub fn join(&mut self) -> Result<i32> {
-        self.ensure_usable()?;
+    /// An idle driver image returns [`Error::NothingToJoin`].
+    /// Runtime requirements and cancellation are as for [`run`](Self::run).
+    pub async fn join(&mut self) -> Result<i32> {
+        self.check_ready()?;
         if self.exited.is_none() && self.has_driver() && !self.config.call_in_flight() {
             return Err(Error::NothingToJoin);
         }
         loop {
-            match self.step_with(None)? {
+            match self.step().await? {
                 Yield::Exited { status } => return Ok(status),
-                // A driver's call finished, but a driver never exits on its
-                // own, so there is nothing more to join -- report it rather
-                // than loop forever on an idle driver.
                 Yield::CallDone | Yield::CallFailed { .. } if self.has_driver() => {
                     return Err(Error::NothingToJoin);
                 }
-                Yield::CallDone | Yield::CallFailed { .. } | Yield::Blocked { .. } => {}
+                _ => {}
             }
         }
+    }
+
+    /// Wait asynchronously for work, then run the guest to its next boundary.
+    ///
+    /// Host-call completions, timers and socket readiness share one futures
+    /// set. Ready events are coalesced with batched replies into one entry.
+    /// Dropping the future during its wait poisons the sandbox and drops
+    /// pending operations. An explicit restore is required to reuse it.
+    /// An idle driver with nothing to wait for returns `Blocked` immediately.
+    ///
+    /// Requires Tokio's time and I/O drivers. This has no timeout argument.
+    /// Cancelling it with `tokio::time::timeout` poisons the sandbox; it is not
+    /// a bounded probe. Keep the future alive to wait again without cancellation.
+    pub async fn step(&mut self) -> Result<Yield> {
+        self.check_ready()?;
+        let mut drive = AsyncDriveDropGuard {
+            sandbox: self,
+            finished: false,
+        };
+        let result = drive.sandbox.step_inner().await;
+        drive.finished = result.is_ok();
+        result
+    }
+
+    async fn step_inner(&mut self) -> Result<Yield> {
+        use futures::future::poll_fn;
+
+        if let Some(y) = self.pending.take() {
+            return Ok(y);
+        }
+        if let Some(exit) = self.exited {
+            return Ok(exit);
+        }
+        if !self.config.async_calls.is_pending()
+            && self
+                .config
+                .net
+                .as_ref()
+                .is_some_and(|net| net.needs_async_wait())
+        {
+            let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
+            if !matches!(self.note(yielded), Yield::Blocked { .. }) {
+                return Ok(yielded);
+            }
+            if self
+                .config
+                .net
+                .as_ref()
+                .is_some_and(|net| net.needs_async_wait())
+            {
+                return Err(Error::Wait(std::io::Error::other(
+                    "the kernel did not submit an asynchronous network wait",
+                )));
+            }
+        }
+        self.config
+            .async_calls
+            .set_timer(self.config.next_wakeup_at());
+        if !self.config.async_calls.is_pending() && !self.config.can_wake() {
+            if self.config.call_in_flight() || !self.has_driver() {
+                return Err(Error::Deadlocked);
+            }
+            return Ok(Yield::Blocked { until: None });
+        }
+        let completed = poll_fn(|cx| self.config.async_calls.poll_batch(cx))
+            .await
+            .map_err(Error::Wait)?
+            == async_calls::Wake::Calls;
+        let result = if completed {
+            let batch = self.config.async_calls.take_batch();
+            self.config.enter(&mut self.sandbox, "step_async", (batch,))
+        } else {
+            self.config.enter(&mut self.sandbox, "step", ())
+        };
+        match result {
+            Ok(yielded) => {
+                if completed {
+                    self.config.async_calls.delivered();
+                }
+                Ok(self.note(yielded))
+            }
+            Err(error) => {
+                if self.sandbox.status().is_poisoned() {
+                    self.config.async_calls.clear();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn take_text_result(&self) -> Result<String> {
+        let bytes = self.take_result().unwrap_or_default();
+        String::from_utf8(bytes).map_err(|e| {
+            // Put it back, so take_result hands it over as bytes.
+            *self.config.result.lock().unwrap() = Some(e.into_bytes());
+            Error::ResultNotText
+        })
+    }
+
+    /// The result of the last call, if its driver sent one: for a call
+    /// submitted with [`submit`](Self::submit) and driven with
+    /// [`step`](Self::step) to [`Yield::CallDone`].  Taken, so a second
+    /// take returns `None`.
+    pub fn take_result(&self) -> Option<Vec<u8>> {
+        self.config.result.lock().unwrap().take()
     }
 
     /// Hand the driver a call without waiting for it to finish.
@@ -1589,27 +3582,34 @@ impl AppSandbox {
     /// [`step`](Self::step); [`Yield::CallDone`] marks the return.  This is
     /// how to keep the boundaries for yourself: to talk to a server the
     /// script started, or to checkpoint in the middle of the call.
+    /// Queued host calls are not polled here, even outside a Tokio runtime;
+    /// await [`step`](Self::step) to drive them. (Inside a runtime, a
+    /// filesystem backend is asked once as the guest makes its call, and a
+    /// result that is ready is the guest's at once.)
+    /// Socket creation and listener setup can themselves queue host calls.
+    /// Wait for an explicit guest readiness signal before connecting a peer;
+    /// returning from `submit` does not mean the server is listening yet.
     ///
     /// ```no_run
-    /// # use std::time::Duration;
     /// # use hyperlight_unikraft::{SandboxBuilder, Yield};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
     /// # let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio").boot()?;
     /// sandbox.submit("import select; print('a'); select.select([], [], [], 1); print('b')")?;
     /// // 'a' is printed and the script is parked on its one-second wait.
-    /// let y = sandbox.step(Duration::from_secs(5))?;
+    /// let y = sandbox.step().await?;
     /// // Waited ~1 s (VM halted), re-entered, 'b' printed, script returned.
     /// assert_eq!(y, Yield::CallDone);
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// Errors if the guest has exited ([`Error::GuestExited`]), has no
     /// driver ([`Error::NoDriver`]), or already has a call in flight
     /// ([`Error::CallInFlight`]: the kernel serves one at a time).
     pub fn submit(&mut self, exec: impl Into<Exec>) -> Result<()> {
-        self.ensure_usable()?;
-        if let Some(Yield::Exited { status }) = self.exited {
-            return Err(Error::GuestExited { status });
-        }
+        self.check_ready()?;
+        self.ensure_running()?;
         // The kernel would reject it too (nothing reads /dev/hlcall);
         // refusing here is earlier and says why.
         if !self.has_driver() {
@@ -1618,21 +3618,54 @@ impl AppSandbox {
         if self.config.call_in_flight() {
             return Err(Error::CallInFlight);
         }
-        let (name, arg) = match exec.into() {
-            Exec::Code(code) => ("Exec", code),
+        // A finished outcome still waiting for a step (the call a restored
+        // snapshot had in flight, finishing on its resume) is not this
+        // call's: it must not end this call's wait.
+        if matches!(
+            self.pending,
+            Some(Yield::CallDone | Yield::CallFailed { .. })
+        ) {
+            self.pending = None;
+        }
+        *self.config.result.lock().unwrap() = None;
+        // Trailing on every call: the kernel answers the driver's
+        // environment refresh from its copy while this matches.
+        let env = self.config.env_version();
+        // Refused here, whole and with the reason, rather than by the transport
+        let fits = |bytes: usize| {
+            if bytes > CALL_PAYLOAD_MAX {
+                Err(Error::CallTooLarge { bytes })
+            } else {
+                Ok(())
+            }
+        };
+        let yielded = match exec.into() {
+            Exec::Code(code) => {
+                fits(code.len())?;
+                self.config.enter(&mut self.sandbox, "Exec", (code, env))?
+            }
             Exec::File(path) => {
                 let code = std::fs::read_to_string(&path).map_err(|source| Error::Script {
                     path: path.clone(),
                     source,
                 })?;
-                ("Exec", code)
+                fits(code.len())?;
+                self.config.enter(&mut self.sandbox, "Exec", (code, env))?
             }
             // Dispatched under its own name so the driver runs the named
             // guest file (empty command → its conventional entrypoint)
             // rather than treating the payload as inline code.
-            Exec::Guest(cmd) => ("GuestExec", cmd),
+            Exec::Guest(cmd) => {
+                fits(cmd.len())?;
+                self.config
+                    .enter(&mut self.sandbox, "GuestExec", (cmd, env))?
+            }
+            Exec::Call { function, input } => {
+                fits(function.len() + input.len())?;
+                self.config
+                    .enter(&mut self.sandbox, "Call", (function, input, env))?
+            }
         };
-        let yielded = self.config.enter(&mut self.sandbox, name, arg)?;
         match self.note(yielded) {
             Yield::Blocked { .. } => {}
             terminal => self.pending = Some(terminal),
@@ -1646,71 +3679,51 @@ impl AppSandbox {
     /// terminal outcome (a call in flight at snapshot time finishing, or
     /// the process exiting) is kept for the next [`step`](Self::step).
     fn resume(&mut self) -> Result<()> {
-        self.ensure_usable()?;
-        let yielded = self.config.enter(&mut self.sandbox, "resume", ())?;
-        match self.note(yielded) {
+        let yielded = self.config.enter(&mut self.sandbox, "resume", ());
+        // Count from here even when the entry failed: the last baseline
+        // belongs to the guest state the restore discarded.
+        let clean = self.mark_clean();
+        match self.note(yielded?) {
             Yield::Blocked { .. } => {}
             terminal => self.pending = Some(terminal),
         }
+        clean
+    }
+
+    /// Bytes of memory the guest has written since this sandbox was last
+    /// restored ([`restore`](Self::restore), or a boot from a snapshot) or
+    /// snapshotted.  What the kernel writes on a restore to resume the
+    /// guest is not counted; after a snapshot, what it writes to pick up
+    /// again on the next entry is.
+    ///
+    /// Every page the guest writes after a restore comes from its scratch
+    /// page allocator, and this is how far that allocator has moved.  The
+    /// kernel takes pages for its own frame allocator a chunk at a time, so
+    /// this can be ahead of what the guest wrote by up to about 1 MiB, and
+    /// by more around a large allocation, whose chunk is several times its
+    /// size.  The guest controls the value: a malicious guest can make it
+    /// report less or more than it wrote.
+    ///
+    /// A freshly booted sandbox writes into memory its kernel set aside at
+    /// boot, so until its first snapshot or restore this stays near 0.
+    pub fn dirty_bytes(&self) -> Result<u64> {
+        let allocated = self.sandbox.scratch_allocated_bytes()?;
+        Ok(allocated.saturating_sub(self.config.clean_scratch_bytes))
+    }
+
+    /// Count [`dirty_bytes`](Self::dirty_bytes) from here.
+    fn mark_clean(&mut self) -> Result<()> {
+        self.config.clean_scratch_bytes = self.sandbox.scratch_allocated_bytes()?;
         Ok(())
     }
 
-    /// Remember an exit; everything else needs no bookkeeping.
+    /// Remember an exit.
     fn note(&mut self, yielded: Yield) -> Yield {
         if let Yield::Exited { .. } = yielded {
+            self.config.async_calls.clear();
             self.exited = Some(yielded);
         }
         yielded
-    }
-
-    /// Advance the guest by one step.
-    ///
-    /// Waits until the guest may be runnable again (its next timer is due,
-    /// or one of its host sockets is readable), at most `timeout`; then
-    /// enters the VM, lets the scheduler run until every guest thread is
-    /// blocked, and returns why it stopped.  If `timeout` runs out first
-    /// nothing has changed, and the last [`Yield::Blocked`] is returned
-    /// without entering, so `Duration::ZERO` is a non-blocking probe.
-    ///
-    /// The VM is halted for the whole wait; the host thread sits in
-    /// `poll(2)`.  [`run`](Self::run) and [`join`](Self::join) are loops
-    /// over this with no bound: they wait until a timer or a socket wakes
-    /// the guest, and fail if nothing could.
-    ///
-    /// Errors if the guest is deadlocked ([`Error::Deadlocked`]): nothing
-    /// can wake it and something is owed that only it can produce (see
-    /// [`run`](Self::run)).
-    pub fn step(&mut self, timeout: Duration) -> Result<Yield> {
-        self.step_with(Some(timeout))
-    }
-
-    /// [`step`](Self::step) with an optional bound; `None` waits until the
-    /// guest can run, however long that takes, and returns at once when
-    /// nothing could ever wake it (see [`GuestConfig::can_wake`]).
-    fn step_with(&mut self, timeout: Option<Duration>) -> Result<Yield> {
-        self.ensure_usable()?;
-        if let Some(y) = self.pending.take() {
-            return Ok(y);
-        }
-        if let Some(exit) = self.exited {
-            return Ok(exit);
-        }
-        // A guest nothing can wake -- no timer, no live host socket -- while
-        // something is owed that only it can produce (a call's return, or
-        // an entry-point workload's exit) is stuck for good: waiting any
-        // longer, for any timeout, would be waiting forever.  A driver
-        // idle between calls is not that; the host wakes it by submitting.
-        if !self.config.can_wake() && (self.config.call_in_flight() || !self.config.has_driver()) {
-            return Err(Error::Deadlocked);
-        }
-        // Wait for the guest to become runnable.
-        if !self.config.wait_runnable(timeout) {
-            return Ok(Yield::Blocked {
-                until: self.config.next_wakeup_at(),
-            });
-        }
-        let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
-        Ok(self.note(yielded))
     }
 
     /// Capture the guest at the current boundary: every parked thread, the
@@ -1721,17 +3734,85 @@ impl AppSandbox {
     /// itself.
     ///
     /// Errors with [`Error::GuestExited`] once the guest process has
-    /// exited: there is nothing left to resume. Returns
-    /// [`Error::BrokerSnapshot`] when a broker runtime is registered.
+    /// exited: there is nothing left to resume.
+    ///
+    /// Pending host calls are allowed. Taking the snapshot does not cancel or
+    /// poll the original calls. Unfinished calls in the restored
+    /// branch return EINTR without invoking host handlers. Completed but undelivered host
+    /// results are interrupted too. Already-delivered guest results are preserved.
+    /// This does not undo external effects or make arbitrary retries safe.
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
-        self.ensure_usable()?;
-        if let Some(Yield::Exited { status }) = self.exited {
-            return Err(Error::GuestExited { status });
-        }
+        self.check_snapshot()?;
+        let snapshot = self.sandbox.snapshot()?;
+        self.mark_clean()?;
+        record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    fn check_snapshot(&self) -> Result<()> {
+        self.check_ready()?;
+        self.ensure_running()?;
         if self.config.broker_runtime.is_some() {
             return Err(Error::BrokerSnapshot);
         }
-        Ok(self.sandbox.snapshot()?)
+        Ok(())
+    }
+
+    /// [`snapshot`](Self::snapshot), but with `mb` MiB of scratch: this
+    /// sandbox continues on `mb` MiB, and so does a sandbox restored from
+    /// the snapshot.  Booting needs room to unpack the rootfs; guest
+    /// function calls need far less, so restores of a smaller snapshot cost
+    /// less.  A larger one gives guest function calls more room than the
+    /// sandbox booted with.  The snapshot records `mb`
+    /// ([`snapshot_scratch_mb`]), as do later plain snapshots of this
+    /// sandbox.
+    ///
+    /// - `mb` above hyperlight's maximum memory size errors with
+    ///   `Error::Hyperlight(MemoryRequestTooBig)`.
+    /// - A size too small for the transport errors with
+    ///   `Error::Hyperlight(MemoryRequestTooSmall)` before the guest is
+    ///   entered.  Room for the page tables is checked when the snapshot is
+    ///   built, after any pending transport checkpoint has run in the guest;
+    ///   that error, the same variant, leaves the sandbox usable.  So does
+    ///   the error for a larger size whose scratch would cover a guest
+    ///   mapping, which the kernel does not make.
+    /// - Whether the kernel fits is not checked.  If it does not, this
+    ///   sandbox's next entry, and [`restore`](Self::restore) of the
+    ///   snapshot, fail with `Error::Hyperlight(GuestAborted)`; until a
+    ///   restore of a snapshot that fits recovers the sandbox, a snapshot
+    ///   fails with `Error::Hyperlight(PoisonedSandbox)`, as does a guest
+    ///   function call after a failed restore.  A
+    ///   new sandbox booted from the snapshot fails to boot, with
+    ///   `Error::Hyperlight(GuestAborted)`.
+    /// - Scratch also holds the transport, page tables and the kernel's own
+    ///   state, so a guest function call gets less than `mb`.  One that
+    ///   runs out either gets its process killed when the kernel's memory
+    ///   budget runs out ([`Error::GuestExited`], status 137, with a
+    ///   single-process driver such as python's), or aborts the guest
+    ///   (`Error::Hyperlight(GuestAborted)`) when scratch itself runs out,
+    ///   which copies of the snapshot's pages also draw on.  A restore
+    ///   recovers the sandbox from either.
+    /// - At the sandbox's own size this is [`snapshot`](Self::snapshot).
+    ///   Any other size captures a new snapshot and moves the sandbox to
+    ///   it.
+    /// - Errors with [`Error::GuestExited`] once the guest process has
+    ///   exited.
+    pub fn snapshot_with_scratch_mb(&mut self, mb: usize) -> Result<Arc<Snapshot>> {
+        self.check_snapshot()?;
+        let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
+        let snapshot = self.sandbox.snapshot_with_options(&options)?;
+        // The sandbox continues from the capture, on its scratch size.
+        self.config.scratch_size = Some(mb_to_bytes(mb));
+        self.mark_clean()?;
+        record_scratch_mb(snapshot, Some(mb))
+    }
+
+    /// A guest that has exited cannot serve a guest function call or be
+    /// snapshotted.
+    fn ensure_running(&self) -> Result<()> {
+        match self.exited {
+            Some(Yield::Exited { status }) => Err(Error::GuestExited { status }),
+            _ => Ok(()),
+        }
     }
 
     /// [`snapshot`](Self::snapshot), then [`save_snapshot`] it to `dir`.
@@ -1744,10 +3825,23 @@ impl AppSandbox {
 
     /// Restore a snapshot into this sandbox in place and put the restored
     /// guest right for this host with a `resume` entry, as
-    /// [`SandboxBuilder::boot`] does.
+    /// [`SandboxBuilder::boot`] does, with this sandbox's mounts.
+    ///
+    /// The sandbox takes the snapshot's scratch size.  If a resized
+    /// snapshot is too small for the kernel, the restore fails, and until a
+    /// restore of a snapshot that fits succeeds, guest function calls,
+    /// snapshots and driving fail with `Error::Hyperlight(PoisonedSandbox)`.
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
-        self.ensure_usable()?;
-        self.sandbox.restore(snapshot)?;
+        let recorded = snapshot_scratch_mb(&snapshot);
+        self.config.async_poisoned = true;
+        let sandbox = &mut self.sandbox;
+        self.config
+            .profile
+            .time("restore: hyperlight", || sandbox.restore(snapshot))?;
+        // The sandbox takes the snapshot's scratch size, which can differ
+        // from its own: known where the snapshot recorded it, unknown
+        // where it did not.
+        self.config.scratch_size = recorded.map(mb_to_bytes);
         // The host sockets belong to the guest state just discarded; the
         // restored guest re-creates the ones it holds on its resume entry.
         if let Some(net) = &self.config.net {
@@ -1761,16 +3855,21 @@ impl AppSandbox {
         }
         self.exited = None;
         self.pending = None;
+        self.config.async_calls.clear();
+        self.config
+            .halt_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.config.async_inbox.lock().unwrap().negotiated = false;
         self.config.forget();
-        if let Err(error) = self.resume() {
-            self.restore_poisoned = true;
-            return Err(error);
-        }
+        self.resume()?;
+        self.check_async_support()?;
+        self.restore_poisoned = false;
+        self.config.async_poisoned = false;
         Ok(())
     }
 
     /// [`restore`](Self::restore) with the snapshot read from `dir`, where
-    /// [`snapshot_to`](Self::snapshot_to) wrote it.
+    /// [`snapshot_to`](Self::snapshot_to) or [`save_snapshot`] wrote it.
     pub fn restore_from(&mut self, dir: impl AsRef<Path>) -> Result<()> {
         self.restore(load_snapshot(dir)?)
     }
@@ -1784,9 +3883,50 @@ impl AppSandbox {
         self.config.has_driver()
     }
 
-    /// Take the guest output captured so far.
+    /// Let the guest see its console as a terminal where this process's
+    /// stdio is one and the output is echoed to it, or not.  Off until
+    /// turned on ([`SandboxBuilder::console_terminal`]): what a runtime
+    /// decides about its console at boot, in a call before a snapshot, and
+    /// so in the snapshot, is then the same whatever process made it.  Turn
+    /// it on for the workload whose output a person reads.
+    pub fn console_terminal(&self, on: bool) {
+        self.config
+            .console
+            .terminal
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Take the guest output captured so far: standard output and
+    /// standard error, in the order the guest wrote them.  It also drops
+    /// what [`take_stderr`](Self::take_stderr) would return, text and
+    /// omitted count, so take that first.
     pub fn drain_output(&self) -> String {
         self.config.drain_output()
+    }
+
+    /// Take the guest standard error captured so far, apart from standard
+    /// output.  [`drain_output`](Self::drain_output) has it too, in place.
+    pub fn drain_stderr(&self) -> String {
+        self.config.take_stderr().text
+    }
+
+    /// [`drain_output`](Self::drain_output), and how many bytes
+    /// [`SandboxBuilder::output_limit`] left out of it.
+    pub fn take_output(&self) -> CapturedOutput {
+        self.config.take_output()
+    }
+
+    /// [`drain_stderr`](Self::drain_stderr), and how many bytes
+    /// [`SandboxBuilder::output_limit`] left out of it.
+    pub fn take_stderr(&self) -> CapturedOutput {
+        self.config.take_stderr()
+    }
+
+    /// This sandbox's profile ([`SandboxBuilder::profile`]): print its
+    /// [`report`](Profile::report), or [`reset`](Profile::reset) it after a
+    /// warm-up.  Empty unless profiling is on.
+    pub fn profile(&self) -> &Profile {
+        &self.config.profile
     }
 
     /// Set guest environment variables for the next call.
@@ -1795,10 +3935,30 @@ impl AppSandbox {
     }
 
     /// A handle that can break an entry in progress from another thread
-    /// (see [`hyperlight_host::hypervisor::InterruptHandle`]): the way out
-    /// of a step that will not come back, at the cost of the sandbox.
+    /// (see [`hyperlight_host::hypervisor::InterruptHandle`]), the way out
+    /// of a step that will not come back, at the cost of the guest, which
+    /// serves nothing more until a restore.  It stays the sandbox's across
+    /// [`restore`](Self::restore) and [`restore_from`](Self::restore_from),
+    /// so it also stops their `resume` entry, which then fails with
+    /// `Error::Hyperlight(ExecutionCanceledByHost)`; a later restore
+    /// recovers the sandbox.  For a boot, see
+    /// [`SandboxBuilder::on_interrupt_handle`].
     pub fn interrupt_handle(&self) -> Arc<dyn hyperlight_host::hypervisor::InterruptHandle> {
         self.sandbox.interrupt_handle()
+    }
+
+    /// Where the host listens for the guest's TCP listener on `port`, the
+    /// port the guest bound: under
+    /// [`SandboxBuilder::redirect_listeners`], the redirect address and the
+    /// port the host picked; otherwise the address the guest bound.  A
+    /// listener the guest bound to port 0 is known by the port it was
+    /// given.  `None` if the guest does not listen on `port`.  A restore
+    /// binds the listeners again ([`restore`](Self::restore) and
+    /// [`restore_from`](Self::restore_from) return once they are), under a
+    /// redirect on new ports; one the guest bound to port 0 is given a new
+    /// guest port too.
+    pub fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
+        self.config.net.as_ref()?.listen_addr(port)
     }
 }
 
@@ -1807,32 +3967,56 @@ impl AppSandbox {
 ///
 /// Creates a default [`GuestConfig`] (the snapshot already has the guest's
 /// cmdline/initrd), registers host functions, and rebuilds a
-/// [`MultiUseSandbox`] from the snapshot.  The caller must re-supply the same
-/// mounts the snapshot was saved with (see [`SandboxBuilder::from_snapshot`]).
-///
-/// TODO: Add a `GetMountConfig` host function so the kernel can query
-/// mount configuration at restore time and reconcile its VFS mount
-/// table — unmounting stale entries and mounting new ones — instead of
-/// requiring the caller to pass identical mounts.
+/// [`Sandbox`] from the snapshot.  `mounts` are the restored
+/// guest's: the kernel reads them through `GetMounts` on its `resume`
+/// entry and makes its mount table match.
+#[allow(clippy::too_many_arguments)]
 fn restore_snapshot(
     snapshot: Arc<Snapshot>,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
+    listen_redirect: Option<IpAddr>,
+    host_functions: HostFunctionTable,
+    guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    console: Console,
     broker_runtime: Option<broker_runtime::BrokerRuntime>,
-) -> Result<(MultiUseSandbox, GuestConfig)> {
-    let runtime_for_registration = broker_runtime.clone();
-    let (sandbox, mut config) =
-        restore_snapshot_with(snapshot, mounts, network, listen_ports, |functions| {
-            GuestConfig::register_broker_host_functions(
-                functions,
-                runtime_for_registration.as_ref(),
-            )
-        })?;
+) -> Result<(Sandbox, GuestConfig)> {
+    // The snapshot's own layout sizes the guest; the config carries the
+    // size the snapshot recorded, if it did.
+    let mut config = GuestConfig::new(
+        String::new(),
+        snapshot_scratch_mb(&snapshot).map(mb_to_bytes),
+        0,
+        0,
+        mounts,
+        network,
+        listen_ports,
+        listen_redirect,
+    )
+    .with_host_functions(host_functions)
+    .with_console(console);
     if let Some(runtime) = &broker_runtime {
         runtime.reset_for_fresh_vm()?;
     }
     config.broker_runtime = broker_runtime;
+    let mut hf = HostFunctions::default();
+    config.register(&mut hf)?;
+
+    // The restoring VM must declare the same MSRs as the saving VM: the
+    // snapshot persists exactly those MSRs and restore validates them
+    // against this set (see [`GUEST_MSRS`]).  from_snapshot takes the
+    // layout sizes from the snapshot itself, so we only set the ones we
+    // know to match (avoiding a spurious layout-override warning) and let
+    // it override scratch.
+    let mut builder = apply_guest_msrs(apply_transport(
+        VmBuilder::from_snapshot(snapshot).host_functions(hf),
+    ))?;
+    if let Some(level) = guest_log_level {
+        builder = builder.guest_log_level(level);
+    }
+
+    let sandbox = builder.build()?;
     Ok((sandbox, config))
 }
 
@@ -1842,43 +4026,30 @@ pub(crate) fn restore_snapshot_with<E>(
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
     register: impl FnOnce(&mut HostFunctions) -> std::result::Result<(), E>,
-) -> std::result::Result<(MultiUseSandbox, GuestConfig), E>
+) -> std::result::Result<(Sandbox, GuestConfig), E>
 where
     E: From<Error>,
 {
-    if mounts.is_empty() {
-        debug!(
-            "restore: no mounts provided — if the snapshot was saved with mounts, hostfs operations will fail"
-        );
-    }
     let config = GuestConfig::new(
         String::new(),
-        DEFAULT_SCRATCH_MB * 1024 * 1024,
+        snapshot_scratch_mb(&snapshot).map(mb_to_bytes),
         0,
         0,
         mounts,
         network,
         listen_ports,
-    );
+        None,
+    )
+    .with_console(Console::new(usize::MAX, true, false));
     let mut hf = HostFunctions::default();
     config.register(&mut hf).map_err(E::from)?;
     register(&mut hf)?;
 
-    // The restoring VM must declare the same MSRs as the saving VM: the
-    // snapshot persists exactly those MSRs and restore validates them
-    // against this set (see [`GUEST_MSRS`]).  from_snapshot takes the
-    // layout sizes from the snapshot itself, so we only set the ones we
-    // know to match (avoiding a spurious layout-override warning) and let
-    // it override scratch.
-    let mut sbcfg = SandboxConfiguration::default();
-    sbcfg.set_input_data_size(IO_STACK_SIZE);
-    sbcfg.set_output_data_size(IO_STACK_SIZE);
-    sbcfg.set_heap_size(HEAP_SIZE);
-    apply_guest_msrs(&mut sbcfg).map_err(E::from)?;
-
-    let sandbox = MultiUseSandbox::from_snapshot(snapshot, hf, Some(sbcfg))
-        .map_err(Error::from)
-        .map_err(E::from)?;
+    let builder = apply_guest_msrs(apply_transport(
+        VmBuilder::from_snapshot(snapshot).host_functions(hf),
+    ))
+    .map_err(E::from)?;
+    let sandbox = builder.build().map_err(Error::from).map_err(E::from)?;
     Ok((sandbox, config))
 }
 
@@ -1890,21 +4061,405 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
+    async fn pending_network_calls_are_interrupted_on_restore() {
+        let rootfs =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
+        for (socket_type, setup, operation) in [
+            ("SOCK_STREAM", "", "s.connect(('192.0.2.1', 9))"),
+            ("SOCK_DGRAM", "", "s.sendto(b'data', ('192.0.2.1', 9))"),
+            (
+                "SOCK_DGRAM",
+                "s.connect(('192.0.2.1', 9))\n",
+                "s.send(b'data')",
+            ),
+        ] {
+            let mut app = SandboxBuilder::from_initrd(&rootfs)
+                .network(NetworkPolicy::BlockList(
+                    BlockList::from_hosts(&["localhost"]).unwrap(),
+                ))
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            // Python retries interrupted sends; restored connected sockets are dead.
+            let completion = if socket_type == "SOCK_STREAM" || !setup.is_empty() {
+                let error = if setup.is_empty() { "EINTR" } else { "EPIPE" };
+                format!(
+                    "try:\n    {operation}\n    raise AssertionError('not interrupted')\n\
+                     except OSError as e:\n    assert e.errno == errno.{error}, e\n"
+                )
+            } else {
+                // Python may retry EINTR before restored writable readiness
+                // has been published for this nonblocking datagram socket.
+                format!(
+                    "try:\n    assert {operation} == 4\n\
+                     except BlockingIOError as e:\n    assert e.errno == errno.EAGAIN, e\n"
+                )
+            };
+            app.run(format!(
+                "import socket, errno\ns = socket.socket(socket.AF_INET, socket.{socket_type})\n\
+                 s.setblocking(False)\n\
+                 {setup}\n\
+                 import select\n\
+                 if s.type == socket.SOCK_DGRAM: assert select.select([], [s], [], 1)[1]"
+            ))
+            .await
+            .unwrap();
+            app.submit(format!("{completion}s.close()\nprint('resumed')"))
+                .unwrap();
+            assert!(app.config.async_calls.is_pending());
+            let snapshot = app.snapshot().unwrap();
+            app.restore(snapshot).unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match app.step().await.unwrap() {
+                        Yield::Blocked { .. } => {}
+                        result => break result,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result,
+                Yield::CallDone,
+                "{operation}\n{}{}",
+                app.drain_output(),
+                app.drain_stderr()
+            );
+            assert!(app.drain_output().contains("resumed"));
+            if app.config.async_calls.is_pending() {
+                app.snapshot().unwrap();
+                assert_eq!(app.step().await.unwrap(), Yield::Blocked { until: None });
+            }
+            assert!(!app.config.async_calls.is_pending());
+            app.snapshot().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
+    fn restore_discards_prepared_replies() {
+        use futures::{FutureExt, future::poll_fn};
+        let rootfs =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
+        let mut app = SandboxBuilder::from_initrd(rootfs)
+            .async_host_function("work", |_| async { Ok("7".into()) })
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        app.submit(
+            "import hyperlight\ntry:\n    hyperlight.call('work')\n    raise AssertionError('stale result')\n\
+             except RuntimeError as e:\n    assert 'Interrupted system call' in str(e), e\n\
+             print('interrupted')"
+        ).unwrap();
+        assert_eq!(
+            poll_fn(|cx| app.config.async_calls.poll_batch(cx))
+                .now_or_never()
+                .unwrap()
+                .unwrap(),
+            async_calls::Wake::Calls
+        );
+        let snapshot = app.snapshot().unwrap();
+        app.restore(snapshot).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                loop {
+                    match app.step().await.unwrap() {
+                        Yield::CallDone => break,
+                        Yield::Blocked { .. } => {}
+                        other => panic!("{other:?}: {}", app.drain_output()),
+                    }
+                }
+            });
+        assert!(app.drain_output().contains("interrupted"));
+        app.snapshot().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
+    fn malformed_batches_do_not_partially_wake_waiters() {
+        let rootfs =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
+        let mut app = SandboxBuilder::from_initrd(rootfs)
+            .async_host_function("wait", |_| std::future::pending())
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        app.submit("import hyperlight; assert hyperlight.call('wait') == 7")
+            .unwrap();
+        let mut valid = vec![
+            1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, b'7',
+        ];
+        valid[8..16].copy_from_slice(&(async_calls::GUEST_ID_BIT + 1).to_le_bytes());
+        let mut bad_version = valid.clone();
+        bad_version[0] = 2;
+        let mut unknown_id = valid.clone();
+        unknown_id[8] = 2;
+        let mut bad_length = valid.clone();
+        bad_length[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut duplicate = valid.clone();
+        duplicate[4] = 2;
+        duplicate.extend_from_slice(&valid[8..]);
+        let mut bad_tag = valid.clone();
+        bad_tag[20] = 2;
+        let mut bad_interrupt = valid.clone();
+        bad_interrupt[20] = 3;
+        let mut single_byte_interrupt = bad_interrupt.clone();
+        single_byte_interrupt[16..20].copy_from_slice(&1u32.to_le_bytes());
+        single_byte_interrupt.pop();
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        for batch in [
+            vec![],
+            bad_version,
+            unknown_id,
+            bad_length,
+            duplicate,
+            bad_tag,
+            bad_interrupt,
+            single_byte_interrupt,
+            valid[..valid.len() - 1].to_vec(),
+            trailing,
+        ] {
+            assert!(matches!(
+                app.config.enter(&mut app.sandbox, "step_async", (batch,)),
+                Err(Error::GuestSilent)
+            ));
+            assert!(app.config.call_in_flight());
+        }
+        assert_eq!(
+            app.config
+                .enter(&mut app.sandbox, "step_async", (valid,))
+                .unwrap(),
+            Yield::CallDone
+        );
+        app.config.async_calls.clear();
+    }
+
     /// OCI tags forbid `+`, so a `+build` suffix on the crate version would
     /// make every snapshot save panic.
     #[test]
-    fn snapshot_tag_is_the_crate_version() {
-        assert_eq!(snapshot_tag().to_string(), env!("CARGO_PKG_VERSION"));
+    fn snapshot_tag_is_the_release_and_the_key() {
+        let tag = snapshot_tag().to_string();
+        assert_eq!(tag, format!("{}-{SNAPSHOT_KEY}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(snapshot_tag_key(&tag), Some(SNAPSHOT_KEY));
+        assert_eq!(
+            describe_snapshot_tag(&tag),
+            format!("{} ({SNAPSHOT_KEY})", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    /// The builder is `Sync` without the function being so: it may hold a
+    /// `Cell`, or an `mpsc::Receiver`.
+    #[test]
+    fn the_interrupt_handle_hook_need_not_be_sync() {
+        let cell = std::cell::Cell::new(false);
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        let builder = SandboxBuilder::from_initrd("rootfs.cpio").on_interrupt_handle(move |_| {
+            cell.set(true);
+            let _ = rx.try_recv();
+        });
+        fn sync<T: Sync>(_: &T) {}
+        sync(&builder);
+    }
+
+    /// A boot that fails before the sandbox exists drops the function
+    /// uncalled, so a channel it would send on disconnects.
+    #[test]
+    fn a_boot_that_fails_first_never_calls_the_interrupt_handle_hook() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let err = SandboxBuilder::from_initrd("rootfs.cpio")
+            .host_function("", |_| Ok(String::new()))
+            .on_interrupt_handle(move |h| tx.send(h).unwrap())
+            .boot()
+            .err()
+            .expect("booted with an empty host function name");
+        assert!(matches!(err, Error::HostFunctionName { .. }), "{err:?}");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn guest_output_push_owned_matches_push() {
+        let writes: &[&[u8]] = &[
+            b"plain",
+            "olé".as_bytes(),
+            b"ends mid \xe2\x82",
+            b"\xac done",
+            b"\xff bad",
+            b"\xc3",
+            b"A",
+            b"\xf0\x9f",
+            b"\x98\x80!",
+            b"",
+            b"tail \xe2",
+        ];
+        let (mut a, mut b) = (GuestOutput::default(), GuestOutput::default());
+        let (mut ta, mut tb) = (String::new(), String::new());
+        for w in writes {
+            ta += &a.push(w);
+            tb += &b.push_owned(w.to_vec());
+            assert_eq!(ta, tb);
+            assert_eq!(a.partial, b.partial);
+        }
+        assert_eq!(a.finish(), b.finish());
+    }
+
+    #[test]
+    fn guest_output_joins_split_characters_and_replaces_bad_bytes() {
+        let mut out = GuestOutput::default();
+        let mut text = out.push(b"ol\xc3");
+        assert_eq!(text, "ol");
+        text += &out.push(b"\xa9 \xff!");
+        assert_eq!(text, "olé \u{fffd}!");
+        text += &out.push(b"\xe2\x82");
+        text += &out.push(b"\xac");
+        assert_eq!(text, "olé \u{fffd}!€");
+        assert!(out.partial.is_empty());
+        // Finished by the next write, even after the text so far is taken.
+        text += &out.push(b"x\xf0\x9f");
+        assert_eq!(std::mem::take(&mut text), "olé \u{fffd}!€x");
+        text += &out.push(b"\x98");
+        text += &out.push(b"\x80 ok");
+        assert_eq!(text, "\u{1f600} ok");
+        // A lead byte the next write does not continue.
+        text += &out.push(b"\xc3");
+        text += &out.push(b"A");
+        assert_eq!(text, "\u{1f600} ok\u{fffd}A");
+        assert!(out.partial.is_empty());
+
+        // A stray lead byte, then a write that starts a character of its
+        // own: the character survives, in order.
+        let mut out = GuestOutput::default();
+        let mut text = out.push(b"ol\xe9");
+        text += &out.push("€5".as_bytes());
+        text += &out.push(b"\n");
+        assert_eq!(text, "ol\u{fffd}€5\n");
+        // Ones that leave a new cut-short character behind each time.
+        let mut out = GuestOutput::default();
+        let mut text = out.push(b"\xc3");
+        text += &out.push(b"\xe2a\xf0\x9f\x98");
+        let tail = out.push(b"\x80");
+        assert_eq!(tail, "\u{1f600}");
+        text += &tail;
+        assert_eq!(text, "\u{fffd}\u{fffd}a\u{1f600}");
+        assert!(out.partial.is_empty());
+        // The guest ends with half a character: it reads as U+FFFD.
+        assert_eq!(out.push(b"!\xe2\x82"), "!");
+        assert_eq!(out.finish(), "\u{fffd}");
+        assert_eq!(out.finish(), "");
+    }
+
+    #[test]
+    fn snapshot_tag_key_reads_only_a_keyed_tag() {
+        assert_eq!(snapshot_tag_key("0.14.0"), None);
+        assert_eq!(
+            snapshot_tag_key("0.15.0-rc1-kdeadbeefdeadbeef-c2"),
+            Some("kdeadbeefdeadbeef-c2")
+        );
+        assert_eq!(snapshot_tag_key("0.15.0-kappa-c2"), None);
+        assert_eq!(
+            snapshot_tag_key(snapshot_tag().as_ref()),
+            Some(SNAPSHOT_KEY)
+        );
+        assert_eq!(describe_snapshot_tag("0.14.0"), "0.14.0");
+    }
+
+    /// A name given twice reaches the guest once, with the last value.
+    #[test]
+    fn env_names_given_twice_keep_the_last() {
+        let config = GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, None, None);
+        config.set_env_vars(&[("A", "1"), ("B", "2"), ("A", "3")]);
+        assert_eq!(*config.env_str.lock().unwrap(), "B=2\0A=3\0");
+    }
+
+    /// Listen ports alone opt into networking, inbound only (see
+    /// hostnet's empty_allow_list_serves_but_reaches_nothing); neither
+    /// leaves it off.
+    #[test]
+    fn listen_ports_alone_enable_networking() {
+        let config =
+            |ports| GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, ports, None);
+        assert!(config(None).net.is_none());
+        assert!(config(Some(ListenPorts::from_ports([8080]))).net.is_some());
+    }
+
+    #[test]
+    fn capture_keeps_everything_under_the_limit() {
+        let mut c = Capture::default();
+        c.push("hello ", 16);
+        c.push("world", 16);
+        assert_eq!(
+            c.take(),
+            CapturedOutput {
+                text: "hello world".into(),
+                omitted: 0
+            }
+        );
+    }
+
+    #[test]
+    fn capture_keeps_the_beginning_and_counts_the_rest() {
+        let mut c = Capture::default();
+        c.push("abcdef", 4);
+        // Room for one more byte later, but the stream has a hole now.
+        c.push("g", 8);
+        let out = c.take();
+        assert_eq!(out.text, "abcd");
+        assert_eq!(out.omitted, 3);
+        assert!(out.truncated());
+        // Drained: a new budget.
+        c.push("xy", 4);
+        assert_eq!(c.take().text, "xy");
+    }
+
+    #[test]
+    fn capture_cuts_between_characters() {
+        let mut c = Capture::default();
+        // "é" is two bytes; the limit falls inside the second one.
+        c.push("aéb", 2);
+        let out = c.take();
+        assert_eq!(out.text, "a");
+        assert_eq!(out.omitted, 3);
+    }
+
+    #[test]
+    fn capture_of_nothing() {
+        let mut c = Capture::default();
+        c.push("abc", 0);
+        c.push("", 0);
+        let out = c.take();
+        assert_eq!(out.text, "");
+        assert_eq!(out.omitted, 3);
+    }
+
+    #[test]
+    fn capture_allocates_no_more_than_the_limit() {
+        let mut c = Capture::default();
+        for _ in 0..1000 {
+            c.push(&"x".repeat(100), 10_000);
+        }
+        assert_eq!(c.text.len(), 10_000);
+        assert_eq!(c.text.capacity(), 10_000);
+        assert_eq!(c.omitted, 90_000);
     }
 
     #[test]
     fn paging_budget_is_75_percent() {
         let cfg = GuestConfig::new(
             String::new(),
-            256 * 1024 * 1024,
+            Some(256 * 1024 * 1024),
             0,
             0,
             Vec::new(),
+            None,
             None,
             None,
         );
@@ -2054,10 +4609,157 @@ mod tests {
         assert!(m.readonly);
     }
 
+    /// An OCI layout directory whose index names one manifest per tag.
+    fn layout_with_tags(tags: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("oci-layout"),
+            r#"{"imageLayoutVersion":"1.0.0"}"#,
+        )
+        .unwrap();
+        let manifests: Vec<String> = tags
+            .iter()
+            .map(|t| {
+                format!(
+                    r#"{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":1,"annotations":{{"org.opencontainers.image.ref.name":"{t}"}}}}"#
+                )
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join("index.json"),
+            format!(
+                r#"{{"schemaVersion":2,"manifests":[{}]}}"#,
+                manifests.join(",")
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn load_error(dir: &Path) -> Error {
+        match load_snapshot(dir) {
+            Err(e) => e,
+            Ok(_) => panic!("a snapshot with no blobs loaded"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_with_another_key_names_the_release_that_saved_it() {
+        let dir = layout_with_tags(&["0.14.0", "0.0.1-k0000000000000000-c0"]);
+        let err = load_error(dir.path());
+        match &err {
+            Error::SnapshotRelease { saved_by, this, .. } => {
+                assert_eq!(saved_by, "0.14.0, 0.0.1 (k0000000000000000-c0)");
+                assert_eq!(
+                    *this,
+                    format!("{} ({SNAPSHOT_KEY})", env!("CARGO_PKG_VERSION"))
+                );
+            }
+            other => panic!("expected SnapshotRelease, got {other}"),
+        }
+        assert!(err.to_string().contains("save it again"));
+    }
+
+    #[test]
+    fn a_snapshot_with_this_key_loads_whatever_release_saved_it() {
+        // The tag matches on the key, so the load goes on to the layout
+        // code, which fails on the missing blob rather than on the tag.
+        let dir = layout_with_tags(&[&format!("0.0.1-{SNAPSHOT_KEY}")]);
+        let err = load_error(dir.path());
+        assert!(
+            !matches!(err, Error::SnapshotRelease { .. }),
+            "refused by key: {err}"
+        );
+        assert!(
+            !err.to_string().contains("no manifest tagged"),
+            "tag not matched: {err}"
+        );
+    }
+
+    #[test]
+    fn fstab_entries_are_the_arg_without_the_brackets() {
+        let mounts = [Mount::rw("/a", "/mnt/a"), Mount::ro("/b", "/mnt/b")];
+        let entries = fstab_entries(&mounts).unwrap();
+        assert_eq!(
+            entries,
+            "0:/mnt/a:hostfs:0x0:immediate:mkmp 1:/mnt/b:hostfs:0x1:immediate:mkmp"
+        );
+        assert_eq!(
+            fstab_arg(&mounts).unwrap(),
+            format!(" vfs.fstab=[{entries}]")
+        );
+        assert_eq!(fstab_entries(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn fstab_entries_stop_at_what_the_kernel_takes() {
+        let many: Vec<Mount> = (0..=MOUNTS_MAX)
+            .map(|i| Mount::rw("/tmp", format!("/mnt/{i}")))
+            .collect();
+        assert!(fstab_entries(&many[..MOUNTS_MAX]).is_ok());
+        assert!(matches!(
+            fstab_entries(&many),
+            Err(Error::MountTable { mounts, .. }) if mounts == MOUNTS_MAX + 1
+        ));
+        let long = [Mount::rw(
+            "/tmp",
+            format!("/mnt/{}", "x".repeat(FSTAB_ENTRIES_MAX)),
+        )];
+        assert!(matches!(
+            fstab_entries(&long),
+            Err(Error::MountTable { .. })
+        ));
+    }
+
     #[test]
     fn fstab_single_rw_mount() {
         let arg = fstab_arg(&[Mount::rw("/tmp/share", "/mnt/host")]).unwrap();
-        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0::mkmp]");
+        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0:immediate:mkmp]");
+    }
+
+    #[test]
+    fn fstab_mount_points_have_no_trailing_slash() {
+        let arg = fstab_arg(&[Mount::rw("/tmp/share", "/mnt/host//")]).unwrap();
+        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0:immediate:mkmp]");
+    }
+
+    #[test]
+    fn fstab_only_a_host_directory_is_immediate() {
+        struct Never;
+        impl FsBackend for Never {
+            fn stat<'a>(&'a self, _: &'a str) -> FsFuture<'a, FileStat> {
+                unimplemented!()
+            }
+            fn read<'a>(&'a self, _: &'a str, _: u64, _: &'a mut [u8]) -> FsFuture<'a, usize> {
+                unimplemented!()
+            }
+            fn write<'a>(&'a self, _: &'a str, _: Option<u64>, _: &'a [u8]) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn create_dir<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn remove<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn truncate<'a>(&'a self, _: &'a str, _: u64) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn list<'a>(&'a self, _: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+                unimplemented!()
+            }
+            fn rename<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+        }
+        let mounts = [
+            Mount::ro("/a", "/mnt/a"),
+            Mount::backend(Arc::new(Never), "/mnt/b", false),
+        ];
+        assert_eq!(
+            fstab_entries(&mounts).unwrap(),
+            "0:/mnt/a:hostfs:0x1:immediate:mkmp 1:/mnt/b:hostfs:0x0::mkmp"
+        );
     }
 
     #[test]
@@ -2075,372 +4777,87 @@ mod tests {
         }
     }
 
-    /// Reproduce the exact byte output of the C `fb_encode_generic` encoder
-    /// for `fs_stat(0, "hello.txt")` and verify Hyperlight can parse it.
-    #[test]
-    fn flatbuffer_generic_encoder_roundtrip() {
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-
-        // Construct the exact bytes the C fb_encode_generic would produce
-        // for hl_hcall_vecbytes("fs_stat", [hlint(0), hlstring("hello.txt")], 2).
-        //
-        // This replicates the logic in hcall.c fb_encode_generic.
-        let c_bytes = build_c_generic_fb(
-            "fs_stat",
-            2, // HL_FCT_HOST
-            9, // HL_RT_VECBYTES (= hlsizeprefixedbuffer)
-            &[CParam::Int(0), CParam::Str("hello.txt")],
-        );
-
-        eprintln!("C-encoded ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        // Try to parse the C-style bytes.
-        let c_parsed = FunctionCall::try_from(c_bytes.as_slice());
-        assert!(
-            c_parsed.is_ok(),
-            "C-encoded FunctionCall should parse: {:?}",
-            c_parsed.err()
-        );
-        let c_parsed = c_parsed.unwrap();
-        assert_eq!(c_parsed.function_name, "fs_stat");
-    }
-
-    /// Roundtrip test for fs_write_bytes with empty VecBytes.
-    #[test]
-    fn flatbuffer_generic_encoder_roundtrip_write() {
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-
-        let c_bytes = build_c_generic_fb(
-            "fs_write_bytes",
-            2, // HL_FCT_HOST
-            0, // HL_RT_INT
-            &[
-                CParam::Int(0),             // mount_idx
-                CParam::Str("written.txt"), // path
-                CParam::ULong(0),           // offset
-                CParam::Int(0),             // append
-                CParam::VecBytes(&[]),      // empty data
-            ],
-        );
-
-        eprintln!("C-encoded fs_write_bytes ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        let result = FunctionCall::try_from(c_bytes.as_slice());
-        match &result {
-            Ok(fc) => eprintln!("PARSED: name={}", fc.function_name),
-            Err(e) => eprintln!("FAILED: {:?}", e),
-        }
-        assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    }
-
-    // Helper types and function to replicate fb_encode_generic from hcall.c
-    enum CParam<'a> {
-        Int(i32),
-        Str(&'a str),
-        ULong(u64),
-        VecBytes(&'a [u8]),
-    }
-
-    fn align4(x: usize) -> usize {
-        (x + 3) & !3
-    }
-    fn align2(x: usize) -> usize {
-        (x + 1) & !1
-    }
-    /// Smallest value >= x that is congruent to 4 mod 8.
-    /// Ensures u64 field at (result + 4) is 8-byte aligned.
-    fn align8_off4(x: usize) -> usize {
-        ((x + 3) & !7) | 4
-    }
-
-    fn ew16(buf: &mut [u8], pos: usize, val: u16) {
-        buf[pos] = val as u8;
-        buf[pos + 1] = (val >> 8) as u8;
-    }
-    fn ew32(buf: &mut [u8], pos: usize, val: u32) {
-        buf[pos] = val as u8;
-        buf[pos + 1] = (val >> 8) as u8;
-        buf[pos + 2] = (val >> 16) as u8;
-        buf[pos + 3] = (val >> 24) as u8;
-    }
-    fn ew64(buf: &mut [u8], pos: usize, val: u64) {
-        for i in 0..8 {
-            buf[pos + i] = (val >> (i * 8)) as u8;
-        }
-    }
-
-    fn build_c_generic_fb(name: &str, call_type: u8, ret_type: u8, params: &[CParam]) -> Vec<u8> {
-        let nlen = name.len();
-        let np = params.len();
-
-        const PM_VT_SZ: usize = 8;
-        const PM_TBL_SZ: usize = 12;
-        const VW_SCALAR_VT_SZ: usize = 6;
-        const VW_INT_TBL_SZ: usize = 8;
-        const VW_ULONG_TBL_SZ: usize = 12;
-        const VW_REF_TBL_SZ: usize = 8;
-
-        struct PLay {
-            pvt: usize,
-            ptbl: usize,
-            vvt: usize,
-            vtbl: usize,
-            vdata: usize,
-            vvtsz: usize,
-            vtblsz: usize,
-        }
-
-        let mut pos: usize = 36;
-        let pvec = if np > 0 {
-            let v = align4(pos);
-            pos = v + 4 + np * 4;
-            v
-        } else {
-            0
-        };
-
-        let mut pl: Vec<PLay> = Vec::new();
-        for param in params.iter().take(np) {
-            let pvt = align2(pos);
-            let ptbl = align4(pvt + PM_VT_SZ);
-            let (vvtsz, vtblsz) = match param {
-                CParam::Int(_) => (VW_SCALAR_VT_SZ, VW_INT_TBL_SZ),
-                CParam::ULong(_) => (VW_SCALAR_VT_SZ, VW_ULONG_TBL_SZ),
-                CParam::Str(_) | CParam::VecBytes(_) => (VW_SCALAR_VT_SZ, VW_REF_TBL_SZ),
-            };
-            let vvt = align2(ptbl + PM_TBL_SZ);
-            let vtbl = match param {
-                CParam::ULong(_) => align8_off4(vvt + vvtsz),
-                _ => align4(vvt + vvtsz),
-            };
-            pos = vtbl + vtblsz;
-            pl.push(PLay {
-                pvt,
-                ptbl,
-                vvt,
-                vtbl,
-                vdata: 0,
-                vvtsz,
-                vtblsz,
-            });
-        }
-
-        // Variable-length data
-        for (i, param) in params.iter().enumerate().take(np) {
-            match param {
-                CParam::Str(s) => {
-                    pl[i].vdata = align4(pos);
-                    pos = pl[i].vdata + 4 + align4(s.len() + 1);
-                }
-                CParam::VecBytes(v) => {
-                    pl[i].vdata = align4(pos);
-                    let dlen = if v.is_empty() { 1 } else { v.len() };
-                    pos = pl[i].vdata + 4 + align4(dlen);
-                }
-                _ => {}
-            }
-        }
-
-        let fnpos = align4(pos);
-        pos = fnpos + 4 + align4(nlen + 1);
-        let total = pos;
-
-        let mut buf = vec![0u8; total];
-
-        // Size prefix
-        ew32(&mut buf, 0, (total - 4) as u32);
-        // Root offset
-        ew32(&mut buf, 4, 16);
-
-        // Root vtable at 8
-        ew16(&mut buf, 8, 12);
-        ew16(&mut buf, 10, 16);
-        ew16(&mut buf, 12, 4); // VT+4: function_name
-        ew16(&mut buf, 14, if np > 0 { 8 } else { 0 }); // VT+6: parameters
-        ew16(&mut buf, 16, 12); // VT+8: function_call_type
-        ew16(&mut buf, 18, 13); // VT+10: expected_return_type
-
-        // Root table at 20
-        ew32(&mut buf, 20, 12); // soffset → vtable at 8
-        ew32(&mut buf, 24, (fnpos - 24) as u32); // func name uoffset
-        if np > 0 {
-            ew32(&mut buf, 28, (pvec - 28) as u32); // params vector uoffset
-        }
-        buf[32] = call_type;
-        buf[33] = ret_type;
-
-        // Params vector
-        if np > 0 {
-            ew32(&mut buf, pvec, np as u32);
-            for (i, layout) in pl.iter().enumerate().take(np) {
-                let ep = pvec + 4 + i * 4;
-                ew32(&mut buf, ep, (layout.ptbl - ep) as u32);
-            }
-        }
-
-        // Each parameter
-        for (param, layout) in params.iter().zip(pl.iter()).take(np) {
-            // Parameter vtable
-            ew16(&mut buf, layout.pvt, PM_VT_SZ as u16);
-            ew16(&mut buf, layout.pvt + 2, PM_TBL_SZ as u16);
-            ew16(&mut buf, layout.pvt + 4, 4);
-            ew16(&mut buf, layout.pvt + 6, 8);
-
-            // Parameter table
-            ew32(&mut buf, layout.ptbl, (layout.ptbl - layout.pvt) as u32);
-            let pv_type = match param {
-                CParam::Int(_) => 1u8,      // HL_PV_HLINT
-                CParam::ULong(_) => 4u8,    // HL_PV_HLULONG (was incorrectly 5=hlfloat!)
-                CParam::Str(_) => 7u8,      // HL_PV_HLSTRING
-                CParam::VecBytes(_) => 9u8, // HL_PV_HLVECBYTES
-            };
-            buf[layout.ptbl + 4] = pv_type;
-            ew32(
-                &mut buf,
-                layout.ptbl + 8,
-                (layout.vtbl - (layout.ptbl + 8)) as u32,
-            );
-
-            // Value vtable
-            ew16(&mut buf, layout.vvt, layout.vvtsz as u16);
-            ew16(&mut buf, layout.vvt + 2, layout.vtblsz as u16);
-            ew16(&mut buf, layout.vvt + 4, 4);
-
-            // Value table
-            ew32(&mut buf, layout.vtbl, (layout.vtbl - layout.vvt) as u32);
-
-            match param {
-                CParam::Int(v) => {
-                    ew32(&mut buf, layout.vtbl + 4, *v as u32);
-                }
-                CParam::ULong(v) => {
-                    ew64(&mut buf, layout.vtbl + 4, *v);
-                }
-                CParam::Str(s) => {
-                    ew32(
-                        &mut buf,
-                        layout.vtbl + 4,
-                        (layout.vdata - (layout.vtbl + 4)) as u32,
-                    );
-                    ew32(&mut buf, layout.vdata, s.len() as u32);
-                    buf[layout.vdata + 4..layout.vdata + 4 + s.len()].copy_from_slice(s.as_bytes());
-                }
-                CParam::VecBytes(v) => {
-                    ew32(
-                        &mut buf,
-                        layout.vtbl + 4,
-                        (layout.vdata - (layout.vtbl + 4)) as u32,
-                    );
-                    ew32(&mut buf, layout.vdata, v.len() as u32);
-                    if !v.is_empty() {
-                        buf[layout.vdata + 4..layout.vdata + 4 + v.len()].copy_from_slice(v);
-                    }
-                }
-            }
-        }
-
-        // Function name string
-        ew32(&mut buf, fnpos, nlen as u32);
-        buf[fnpos + 4..fnpos + 4 + nlen].copy_from_slice(name.as_bytes());
-
-        buf
-    }
-
-    /// Roundtrip test for fs_read_bytes(mount_idx=0, path="test.txt", offset=0, len=32768)
-    /// which uses u64 parameters.
-    #[test]
-    fn flatbuffer_generic_encoder_roundtrip_ulong() {
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-
-        let c_bytes = build_c_generic_fb(
-            "fs_read_bytes",
-            2, // HL_FCT_HOST
-            9, // HL_RT_VECBYTES
-            &[
-                CParam::Int(0),
-                CParam::Str("test.txt"),
-                CParam::ULong(0),
-                CParam::ULong(32768),
-            ],
-        );
-
-        eprintln!("C-encoded fs_read_bytes ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        let c_parsed = FunctionCall::try_from(c_bytes.as_slice());
-        assert!(
-            c_parsed.is_ok(),
-            "C-encoded FunctionCall should parse: {:?}",
-            c_parsed.err()
-        );
-        let c_parsed = c_parsed.unwrap();
-        assert_eq!(c_parsed.function_name, "fs_read_bytes");
-        assert_eq!(c_parsed.parameters.as_ref().unwrap().len(), 4);
-    }
-
-    /// Verify that the C encoder's ULong discriminant matches HL_PV_HLULONG=4
-    /// (not 5=hlfloat) and that 8-byte alignment is respected.
-    #[test]
-    fn c_encoder_ulong_alignment_check() {
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-
-        // First, fix the discriminant and test with type=4 (the REAL HL_PV_HLULONG)
-        let c_bytes = build_c_generic_fb(
-            "fs_write_bytes",
-            2, // HL_FCT_HOST
-            0, // HL_RT_INT
-            &[
-                CParam::Int(0),
-                CParam::Str("written.txt"),
-                CParam::ULong(0),
-                CParam::Int(0),
-                CParam::VecBytes(&[]),
-            ],
-        );
-
-        eprintln!("C-encoded fs_write_bytes ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        let result = FunctionCall::try_from(c_bytes.as_slice());
-        match &result {
-            Ok(fc) => eprintln!("PARSED: name={}", fc.function_name),
-            Err(e) => eprintln!("FAILED: {:?}", e),
-        }
-        assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    }
-
     #[test]
     fn fstab_multiple_mixed_mounts() {
         let arg = fstab_arg(&[Mount::rw("/a", "/mnt/a"), Mount::ro("/b", "/mnt/b")]).unwrap();
         assert_eq!(
             arg,
-            " vfs.fstab=[0:/mnt/a:hostfs:0x0::mkmp 1:/mnt/b:hostfs:0x1::mkmp]"
+            " vfs.fstab=[0:/mnt/a:hostfs:0x0:immediate:mkmp 1:/mnt/b:hostfs:0x1:immediate:mkmp]"
         );
+    }
+
+    #[test]
+    fn single_request_is_added_as_a_token_on_the_options_line() {
+        assert_eq!(with_single_request(""), "");
+        assert_eq!(
+            with_single_request("nameserver 10.0.0.1"),
+            "nameserver 10.0.0.1\noptions single-request\n"
+        );
+        assert_eq!(
+            with_single_request("nameserver 10.0.0.1\noptions ndots:5\n"),
+            "nameserver 10.0.0.1\noptions ndots:5 single-request\n"
+        );
+        // Already there: left alone.
+        assert_eq!(
+            with_single_request("options ndots:5 single-request\n"),
+            "options ndots:5 single-request\n"
+        );
+        // A different option, and a comment, are not the option.
+        assert_eq!(
+            with_single_request("options single-request-reopen\n"),
+            "options single-request-reopen single-request\n"
+        );
+        assert_eq!(
+            with_single_request("# single-request\nnameserver 10.0.0.1\n"),
+            "# single-request\nnameserver 10.0.0.1\noptions single-request\n"
+        );
+    }
+
+    #[test]
+    fn default_scratch_follows_the_driver_in_the_initrd() {
+        let dir = std::env::temp_dir().join(format!("hluk-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = write_cpio(
+            &dir,
+            "node.cpio",
+            &[("usr/local/bin/hl_nodedriver", b"ELF")],
+        );
+        assert_eq!(default_scratch_mb(&node), 512);
+        let plain = write_cpio(&dir, "plain.cpio", &[("bin/app", b"ELF")]);
+        assert_eq!(default_scratch_mb(&plain), DEFAULT_SCRATCH_MB);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_marker_overrides_driver_detection() {
+        let dir = test_dir("cpio-marker");
+        // The agent image shares hl_pywarmdriver with python-shell but
+        // carries etc/hluk-runtime naming the actual runtime.
+        let agent = write_cpio(
+            &dir,
+            "agent.cpio",
+            &[
+                ("usr/local/bin/hl_pywarmdriver", b"ELF"),
+                ("etc/hluk-runtime", b"agent\n"),
+            ],
+        );
+        assert_eq!(default_scratch_mb(&agent), 1536, "marker wins over driver");
+        let scan = scan_cpio(&agent);
+        assert_eq!(scan.runtime.as_deref(), Some("agent"));
+        assert_eq!(
+            scan.entry.as_deref(),
+            Some("/usr/local/bin/hl_pywarmdriver")
+        );
+
+        // Without the marker the same driver maps to python-shell.
+        let shell = write_cpio(
+            &dir,
+            "shell.cpio",
+            &[("usr/local/bin/hl_pywarmdriver", b"ELF")],
+        );
+        assert_eq!(default_scratch_mb(&shell), 256);
+        assert!(scan_cpio(&shell).runtime.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

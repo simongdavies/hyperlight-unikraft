@@ -1,5 +1,8 @@
 name: CI
 
+# Tier 1 of docs/ci.md: Linux and Windows on x86_64, on every pull request
+# and push to main, blocking through ci-passed.  A pull request runs the
+# jobs its files call for (the changes job); a push to main runs them all.
 on:
   workflow_dispatch:
   pull_request:
@@ -17,8 +20,101 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ── Changes ──────────────────────────────────────────────────
+  # What a pull request's files call for, for the other jobs' `if`s:
+  # - full: everything, for any file not named below;
+  # - core: lint and the test job, for changes to integrations/ alone;
+  # - packages: the integrations job's packages (smolagents, mcp, verl,
+  #   openai-agents), as JSON;
+  # - clickhouse: the clickhouse job.
+  # Documentation alone (markdown, docs/, site/, which site.yml builds) calls
+  # for none of them: typos checks it.  The ci/integrations label adds every
+  # integration; it is read when this job starts, so a label added later
+  # counts once all the jobs are re-run.  A push to main, or a run started by
+  # hand, runs everything.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.changes.outputs.full }}
+      core: ${{ steps.changes.outputs.core }}
+      packages: ${{ steps.changes.outputs.packages }}
+      clickhouse: ${{ steps.changes.outputs.clickhouse }}
+    steps:
+      - id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          full=true core=true packages='["smolagents", "mcp", "verl", "openai-agents"]' clickhouse=true
+          if [ "$EVENT" = pull_request ]; then
+            # The files this run's commit changes from its base, as the
+            # event names them, not the pull request's latest: a re-run, or
+            # a newer push, tests this one.  A renamed file counts at its old
+            # path too: moving a file out of src/ changes src/.  Not knowing
+            # them, everything runs: under bash -e, a failure here would skip
+            # every job, and fail ci-passed.
+            if ! files=$(gh api --paginate "repos/$GH_REPO/compare/$BASE...$HEAD?per_page=100" \
+                           --jq '.files[]? | .filename, (.previous_filename // empty)') ||
+               ! labels=$(gh pr view "$PR" --json labels -q '.labels[].name'); then
+              echo "::warning::Could not list the commit's files or the pull request's labels: everything runs."
+              files="" labels=""
+            fi
+            docs=true integrations=true smolagents=false mcp=false verl=false agents=false ch=false
+            while IFS= read -r file; do
+              case $file in
+                "") ;;
+                # Compiled into hluk (build.rs), markdown included
+                templates/*) docs=false integrations=false ;;
+                # Before markdown: a package's tests read its README
+                # (integrations/mcp/tests/test_release.py).  The MCP server
+                # runs its guest through smolagents-hyperlight.
+                integrations/smolagents/*) docs=false smolagents=true mcp=true ;;
+                integrations/mcp/*) docs=false mcp=true ;;
+                integrations/verl/*) docs=false verl=true ;;
+                integrations/openai-agents/*) docs=false agents=true ;;
+                integrations/clickhouse/*) docs=false ch=true ;;
+                *.md|docs/*|site/*) ;;
+                *) docs=false integrations=false ;;
+              esac
+            done <<< "$files"
+            count=$(grep -c . <<< "$files" || true)
+            # None listed: the listing failed, or found nothing to go by.
+            # The compare API lists 300 files at most: a list that long may
+            # be cut short (a renamed file's two paths count twice).
+            if [ "$count" = 0 ] || [ "$count" -ge 300 ]; then
+              echo "$count files listed: everything runs."
+            elif [ "$docs" = true ]; then
+              full=false core=false packages='[]' clickhouse=false
+            elif [ "$integrations" = true ]; then
+              full=false
+              packages=$(jq -cn --argjson s "$smolagents" --argjson m "$mcp" --argjson v "$verl" --argjson a "$agents" \
+                '[if $s then "smolagents" else empty end, if $m then "mcp" else empty end,
+                  if $v then "verl" else empty end, if $a then "openai-agents" else empty end]')
+              clickhouse=$ch
+            fi
+            if grep -qx ci/integrations <<< "$labels"; then
+              packages='["smolagents", "mcp", "verl", "openai-agents"]' clickhouse=true
+            fi
+          fi
+          {
+            echo "full=$full"
+            echo "core=$core"
+            echo "packages=$packages"
+            echo "clickhouse=$clickhouse"
+          } | tee -a "$GITHUB_OUTPUT"
+
   # ── Lint ──────────────────────────────────────────────────────
   lint:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,7 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # v1 namespaces the cache. hyperlight-host's Windows RustEmbed asset
           # (hyperlight_surrogate.exe under target/*/build/hls) is a build-script
@@ -44,6 +140,46 @@ jobs:
       - name: License headers
         run: ./dev/check-license-headers.sh
 
+      - name: Demo-harness unit tests
+        run: python3 ci/test_run_demo.py
+
+  # ── arm64 hosts: build, lint and unit tests ─────────────────
+  # macOS (Hypervisor.framework), Linux and Windows arm64 build different
+  # cfg paths (the arm64 kernel, BSD sockets and errno, WHP on arm64).
+  # Hosted runners can run no guest there (no HVF, no /dev/kvm, no nested
+  # Hyper-V), so only what needs no VM runs; arm64.yml boots the guests
+  # on macOS, Linux and Windows.
+  lint-arm64:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm, windows-11-arm]
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    # Windows builds hyperlight-host's surrogate too, and links slower.
+    timeout-minutes: ${{ startsWith(matrix.os, 'windows') && 40 || 20 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # As in the test job: the cache can lose hyperlight-host's surrogate.
+      - name: Rebuild hyperlight-host on Windows (regenerate the RustEmbed surrogate)
+        if: runner.os == 'Windows'
+        run: cargo clean -p hyperlight-host
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+
   # ── Spell check ──────────────────────────────────────────────
   typos:
     runs-on: ubuntu-latest
@@ -52,10 +188,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: crate-ci/typos@d43b6c087ac471e2ea7b8af622ff15f05c0c365b # v1.50.1
+      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
 
   # ── Kernel verify ────────────────────────────────────────────
   kernel-verify:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -79,6 +217,10 @@ jobs:
   # job builds them once into a cache keyed on their inputs, and every
   # test job on every OS restores that cache.
   rootfs:
+    needs: changes
+    if: >-
+      needs.changes.outputs.core == 'true' || needs.changes.outputs.packages != '[]' ||
+      needs.changes.outputs.clickhouse == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -92,7 +234,7 @@ jobs:
 
       - name: Cache key
         id: key
-        run: echo "key=rootfs-${{ hashFiles('drivers/**', 'conformance/python/**', 'examples/agent/custom/Dockerfile', 'examples/c/**', 'examples/rust/**', 'examples/go/**', 'examples/dotnet-aot/**', 'examples/workerd-executor/**', 'examples/autonomous/**', 'examples/http-server/**', 'examples/agent-framework/local.Dockerfile', 'demos/pptx-gen/Dockerfile.rootfs') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=rootfs-${{ hashFiles('rust-toolchain.toml', 'drivers/**', 'conformance/python/**', 'examples/agent/custom/Dockerfile', 'examples/c/**', 'examples/rust/**', 'examples/go/**', 'examples/wasmtime/**', 'examples/dotnet-aot/**', 'examples/workerd-executor/**', 'examples/autonomous/**', 'examples/http-server/**', 'examples/agent-framework/local.Dockerfile', 'demos/pptx-gen/Dockerfile.rootfs') }}" >> "$GITHUB_OUTPUT"
 
       - name: Cache guest images and test binaries
         id: rootfs-cache
@@ -109,13 +251,13 @@ jobs:
 
       - name: Install .NET SDK
         if: steps.rootfs-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "9.0.x"
 
       - name: Install Go
         if: steps.rootfs-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.24"
           cache: false
@@ -132,7 +274,8 @@ jobs:
   # ── Test ──────────────────────────────────────────────────────
   test:
     name: test (${{ matrix.os }})
-    needs: rootfs
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.core == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -147,8 +290,10 @@ jobs:
             runner: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # v1 namespaces the cache. hyperlight-host's Windows RustEmbed asset
           # (hyperlight_surrogate.exe under target/*/build/hls) is a build-script
@@ -186,7 +331,7 @@ jobs:
           cargo clean -p hyperlight-host
           cargo clean -p hyperlight-host --release
 
-      # The Windows code paths only compile here; lint them here too.
+      # The x64 Windows code paths only compile here; lint them here too.
       - name: cargo clippy
         if: runner.os == 'Windows'
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -194,6 +339,73 @@ jobs:
       # `just test` sets the WHP surrogate pool and thread count on Windows.
       - name: cargo test
         run: just test --locked
+
+  # ── Static Linux binaries ───────────────────────────────────
+  # The Linux release and dev binaries are static musl builds (release.yml,
+  # dev.yml), which the other jobs never compile.  Build both here, and
+  # boot a guest with the x86_64 one, where the hosted runner has KVM.
+  static-linux:
+    name: static-linux (${{ matrix.target }})
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: musl toolchain
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+          # The pinned toolchain first: `target add` installing it by itself
+          # is deprecated in rustup.
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+
+      - name: Build hluk (static)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Static, and runs
+        run: |
+          bin=target/${{ matrix.target }}/release/hluk
+          file "$bin" | grep -Eq 'static(ally|-pie) linked' || { file "$bin"; exit 1; }
+          "$bin" --version
+
+      - name: Restore guest images
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-elfloader
+          key: ${{ needs.rootfs.outputs.cache-key }}
+          fail-on-cache-miss: true
+
+      - name: Enable KVM
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+
+      - name: Boot a guest
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          target/${{ matrix.target }}/release/hluk run \
+            --initrd build-elfloader/python-rootfs.cpio examples/python/hello.py
 
   # ── Demos ──────────────────────────────────────────────────────
   # End-to-end demo/example runs the integration tests don't cover (in-guest
@@ -203,7 +415,8 @@ jobs:
   # both OSes.  One job per (os, demo) so failures are isolated.
   demos:
     name: demos (${{ matrix.os }}, ${{ matrix.demo }})
-    needs: rootfs
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -212,7 +425,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [linux, windows]
-        demo: [supply-chain, autonomous, http-flask, http-express, http-kestrel, pptx, agent-fw-local]
+        demo: [supply-chain, php2shell, autonomous, http-flask, http-express, http-kestrel, pptx, agent-fw-local]
         include:
           - os: linux
             runner: ubuntu-latest
@@ -221,7 +434,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: "v1-rust"
           save-if: false
@@ -229,7 +442,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       # ci/run_demo.py is the cross-platform runner; pin a Python for it.
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -262,10 +475,245 @@ jobs:
       - name: Run demo
         run: just demos ${{ matrix.demo }}
 
+  # ── Integrations ───────────────────────────────────────────
+  # The Python packages in integrations/, smolagents-hyperlight (smolagents),
+  # mcp-server-hyperlight (mcp), verl-hyperlight (verl, on Linux) and
+  # openai-agents-hyperlight (openai-agents, on Linux), with this commit's
+  # hluk and agent image (verl-hyperlight's python image),
+  # their micro-VM tests included, against the oldest release of the library
+  # each builds on and the newest. The MCP server runs its guest through
+  # this commit's smolagents-hyperlight.
+  integrations:
+    name: ${{ matrix.package }} (${{ matrix.os }}, ${{ matrix.deps }} ${{ matrix.package }}, Python ${{ matrix.python }})
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.packages != '[]'
+    runs-on: ${{ matrix.os == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # By their directories under integrations/, rather than their PyPI
+        # names, as every step runs in one; those the changes job calls for.
+        # What depends on the package or the OS is in env and runs-on, not in
+        # an include: one naming a value the list or the exclude leaves out
+        # (Windows, for verl alone) would add a job of its own.
+        package: ${{ fromJSON(needs.changes.outputs.packages) }}
+        os: [linux, windows]
+        deps: [oldest, newest]
+        # verl and openai-agents run on Linux only
+        exclude:
+          - package: verl
+            os: windows
+          - package: openai-agents
+            os: windows
+        include:
+          # The oldest library on the oldest Python the package allows
+          - deps: oldest
+            python: "3.10"
+          - deps: newest
+            python: "3.12"
+    env:
+      # The libraries each package builds on, tested at the floors its
+      # pyproject.toml gives them on the oldest leg
+      FLOORS: >-
+        ${{ matrix.package == 'mcp' && 'mcp smolagents-hyperlight smolagents anyio pydantic rich'
+        || matrix.package == 'verl' && 'filelock' || matrix.package == 'openai-agents' && 'openai-agents'
+        || 'smolagents' }}
+      # This commit's smolagents-hyperlight, which the MCP server runs its
+      # guest through; the oldest leg has the release it allows from PyPI
+      REQUIRES: ${{ matrix.package == 'mcp' && matrix.deps == 'newest' && '-e ../smolagents' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust"
+          # The key names the job, so only this job's own saves restore here
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Restore guest images
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-elfloader
+          key: ${{ needs.rootfs.outputs.cache-key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Enable KVM
+        if: runner.os == 'Linux'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+
+      - name: Rebuild hyperlight-host on Windows (regenerate the RustEmbed surrogate)
+        # As in the test job: a cached build can lack hyperlight_surrogate.exe.
+        if: runner.os == 'Windows'
+        run: cargo clean -p hyperlight-host --release
+
+      - name: Build hluk
+        run: cargo build --release --locked
+
+      - name: Install the package
+        working-directory: integrations/${{ matrix.package }}
+        run: |
+          # shellcheck disable=SC2086 # empty, or an option and its value
+          python -m pip install $REQUIRES -e '.[test]'
+          if [ "${{ matrix.deps }}" = oldest ]; then
+            pins=
+            for library in $FLOORS; do
+              oldest=$(sed -n "s/.*\"$library>=\([0-9.]*\),.*/\1/p" pyproject.toml)
+              if [ -z "$oldest" ]; then
+                echo "::error::pyproject.toml gives $library no floor"
+                exit 1
+              fi
+              pins="$pins $library==$oldest"
+            done
+            python -m pip install $pins
+          fi
+          for library in $FLOORS; do
+            echo "$library $(python -m pip show "$library" | sed -n 's/^Version: //p')"
+          done
+
+      # verl itself, for verl-hyperlight's tests in a real verl (tests/test_with_verl.py): a release,
+      # pinned so that a new one, which may import more, fails no commit that did not change (bump it
+      # on purpose), with what importing it and scoring through its Sandbox Fusion code need and a
+      # CPU torch, rather than its own dependencies, the GPU training stack
+      - name: Install verl
+        if: matrix.package == 'verl' && matrix.deps == 'newest'
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          python -m pip install --no-deps verl==0.9.1
+          python -m pip install packaging==26.3 numpy==2.5.4 ray==2.59.0 tensordict==0.15.2 omegaconf==2.4.0 \
+            transformers==5.20.2
+          python -c "import verl.utils.reward_score.sandbox_fusion; import verl; print('verl', verl.__version__)"
+
+      - name: Lint
+        if: matrix.os == 'linux' && matrix.deps == 'newest'
+        working-directory: integrations/${{ matrix.package }}
+        # Pinned, so that a new ruff release fails no commit that did not change
+        run: |
+          python -m pip install ruff==0.17.1
+          ruff check . && ruff format --check .
+
+      # The Desktop Extension as pypi-publish.yml packs it, validated here, where nothing is published
+      - name: Validate the Desktop Extension
+        if: matrix.package == 'mcp' && matrix.os == 'linux' && matrix.deps == 'newest'
+        working-directory: integrations/mcp
+        # Pinned, as ruff is
+        run: |
+          python pack_mcpb.py "$RUNNER_TEMP/hyperlight.mcpb"
+          # One command a line: bash -e stops at a failing one, but not at one inside an && list
+          mkdir "$RUNNER_TEMP/mcpb"
+          cd "$RUNNER_TEMP/mcpb"
+          unzip -q ../hyperlight.mcpb
+          # What the uv server type runs: its entry point, and the project that names the server to install
+          for file in icon.png src/server.py pyproject.toml; do
+            test -f "$file" || { echo "::error::The packed extension lacks $file"; exit 1; }
+          done
+          npx --yes @anthropic-ai/mcpb@2.1.2 validate manifest.json
+
+      - name: Test
+        working-directory: integrations/${{ matrix.package }}
+        env:
+          RUN_ALL: "1"
+          HLUK_PATH: ${{ github.workspace }}/target/release/hluk${{ runner.os == 'Windows' && '.exe' || '' }}
+          # verl-hyperlight's tests run the python image; the others' the agent image, at the memory it needs
+          HLUK_INITRD: ${{ github.workspace }}/build-elfloader/${{ matrix.package == 'verl' && 'python' || 'agent' }}-rootfs.cpio
+          HLUK_SCRATCH_MB: "1536"
+        run: python -m pytest -v
+
+  # ── ClickHouse integration ─────────────────────────────────
+  # integrations/clickhouse (the HyperlightPython UDF driver) with this
+  # commit's kernel and python image, against a ClickHouse server of a
+  # pinned release: its tests boot guests, and one starts the server.
+  clickhouse:
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.clickhouse == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      # A release with driver-based UDFs, pinned by digest like the images
+      CLICKHOUSE_VERSION: 26.9.22.3
+      CLICKHOUSE_SHA512: 095a868ab34d739d55c303bfff47c806344a84592650b27316aa51a5790f22e03d3bb23df6dcb48d7c21011c2be7723183ab61773a1db345329c269f3e1cdb49
+    defaults:
+      run:
+        working-directory: integrations/clickhouse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust"
+          workspaces: integrations/clickhouse
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Restore guest images
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-elfloader
+          key: ${{ needs.rootfs.outputs.cache-key }}
+          # As the rootfs job saves it: the flag is part of the cache's version
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+
+      - name: Download ClickHouse
+        run: |
+          tarball="clickhouse-common-static-$CLICKHOUSE_VERSION-amd64.tgz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/ClickHouse/ClickHouse/releases/download/v$CLICKHOUSE_VERSION-stable/$tarball"
+          echo "$CLICKHOUSE_SHA512  $RUNNER_TEMP/$tarball" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          echo "CLICKHOUSE_BINARY=$RUNNER_TEMP/clickhouse-common-static-$CLICKHOUSE_VERSION/usr/bin/clickhouse" >> "$GITHUB_ENV"
+
+      - name: cargo fmt
+        run: cargo fmt -- --check
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Lint the guest's Python
+        # Pinned as the integrations job pins it, so that a new ruff release fails no commit that did not change
+        run: |
+          python -m pip install ruff==0.17.1
+          ruff check src/guest.py && ruff format --check src/guest.py
+
+      # Not --locked: the lock follows the root crate, a path dependency,
+      # whose own changes would leave it stale
+      - name: cargo clippy
+        # In the profile the tests build, so that they share one build
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Test
+        env:
+          CLICKHOUSE_HYPERLIGHT_INITRD: ${{ github.workspace }}/build-elfloader/python-rootfs.cpio
+        run: cargo test --release
+
   # ── Conformance ──────────────────────────────────────────────
   conformance:
     name: conformance (${{ matrix.os }})
-    needs: rootfs
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -281,7 +729,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # v1 namespaces the cache. hyperlight-host's Windows RustEmbed asset
           # (hyperlight_surrogate.exe under target/*/build/hls) is a build-script
@@ -347,11 +795,13 @@ jobs:
   # ── Benchmarks ───────────────────────────────────────────────
   bench:
     name: "bench (${{ matrix.os }}, ${{ matrix.runtime }}) — check results ↗"
-    needs: rootfs
+    needs: [changes, rootfs]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write   # push to gh-pages
-    timeout-minutes: 45
+    # 25 of them for the gate's second measurement (benchmarks/gate.sh).
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
@@ -369,7 +819,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # v1 namespaces the cache. hyperlight-host's Windows RustEmbed asset
           # (hyperlight_surrogate.exe under target/*/build/hls) is a build-script
@@ -408,27 +858,27 @@ jobs:
           cargo clean -p hyperlight-host --release
 
       - name: Run benchmarks
+        id: bench
         shell: bash
         run: just bench ${{ matrix.runtime }}
 
-      # The gate: every metric named in benchmarks/limits.json for this
-      # runtime and host OS must stay under its ceiling (ms, or MiB for
-      # snapshot-size).  Metrics not named there are charted but not gated.
+      # The gate: benchmarks/gate.sh, which measures a timing over its
+      # ceiling again before it fails on it. A hang in that second run times
+      # out this step rather than the job, so Store still charts the first.
       - name: Check ceilings
         shell: bash
-        run: |
-          jq -r -e --arg rt '${{ matrix.runtime }}' --arg os '${{ matrix.os }}' \
-             --slurpfile lim benchmarks/limits.json '
-            ($lim[0][$rt][$os] // {}) as $max
-            | [ .[] | select($max[.name] != null and .value > $max[.name])
-                | "\(.name): \(.value) \(.unit) is over the ceiling of \($max[.name]) \(.unit)" ]
-            | if length == 0 then "all \($max | length) ceilings met"
-              else (.[] | "::error::" + .), ("\(length) ceiling(s) exceeded" | error) end
-          ' bench-results.json
+        timeout-minutes: 25
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          HOST: ${{ matrix.os }}
+        run: bash benchmarks/gate.sh "$RUNTIME" "$HOST"
 
+      # Also after a failed "Check ceilings" (its summary table is the
+      # diagnosis), but not after a failed or cancelled bench: there is no
+      # results file then, and the ENOENT here would hide the real failure.
       - name: Store benchmark results
-        if: always()
-        uses: benchmark-action/github-action-benchmark@52576c92bccf6ac60c8223ec7eb2565637cae9ba # v1.22.1
+        if: ${{ !cancelled() && steps.bench.outcome == 'success' }}
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: ${{ matrix.runtime }} benchmarks
           tool: customSmallerIsBetter
@@ -450,11 +900,105 @@ jobs:
   # ── Gate ──────────────────────────────────────────────────────
   ci-passed:
     if: always()
-    needs: [lint, typos, kernel-verify, rootfs, test, demos, conformance, bench]
+    needs: [changes, lint, lint-arm64, typos, kernel-verify, rootfs, test, static-linux, demos, integrations, clickhouse, conformance, bench]
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      actions: read
+      pull-requests: read
     steps:
+      # Skipped passes: a job the changes job did not call for.  A job is
+      # skipped too when one it needs fails or is skipped, and that one is
+      # listed here, so its failure still fails this.
       - name: Verify all jobs passed
         run: |
-          jq --exit-status 'all(.result == "success")' \
+          jq --exit-status 'all(.result == "success" or .result == "skipped")' \
             <<< '${{ toJson(needs) }}'
+
+      # A pull request labelled ci/arm64 also needs its arm64 run to pass. The
+      # labels are read once, when this step starts: a label added later gates
+      # nothing until the job is re-run. The run that counts is the latest
+      # started (a re-run restarts one) for the commit that did not skip (runs
+      # for other labels, for a fork's pushes, or from before the label skip
+      # everything); one awaiting approval, then one cancelled, counts only
+      # when no other does. It is done here, not as a job in arm64.yml,
+      # because the newest check of a name is the one that counts, and a
+      # skipped run's would pass.
+      - name: Wait for the arm64 run
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          for try in 1 2 3; do
+            labels=$(gh pr view "$PR" --json labels -q '.labels[].name') && break
+            [ "$try" -lt 3 ] || { echo "::error::Reading the labels failed."; exit 1; }
+            sleep 20
+          done
+          if ! grep -qx ci/arm64 <<< "$labels"; then
+            echo "Not labelled ci/arm64: no arm64 run needed."
+            exit 0
+          fi
+          rerun="then re-run this job (re-running arm64 alone leaves it failed)"
+          [ "$FORK" = true ] && no_run_limit=600 || no_run_limit=1800
+          started=$SECONDS
+          failures=0
+          while :; do
+            # The pull request's own runs, tier 2: not one started by hand
+            # or the nightly's on the same commit, which run Linux too, a
+            # tier 3 host that blocks nothing.
+            if run=$(gh api "repos/$GH_REPO/actions/workflows/arm64.yml/runs?head_sha=$SHA&per_page=100" \
+                       -q '[.workflow_runs[] | select(.event == "pull_request" and .conclusion != "skipped")]
+                           | sort_by([(.conclusion | if . == "cancelled" then 0 elif . == "action_required" then 1 else 2 end),
+                                      .run_started_at, .id])
+                           | last // empty
+                           | "\(.status) \(.conclusion // "none") \(.html_url)"'); then
+              failures=0
+              if [ -n "$run" ]; then
+                read -r status conclusion url <<< "$run"
+                case "$status $conclusion" in
+                  "completed success") echo "arm64 run passed: $url"; exit 0 ;;
+                  "completed action_required") echo "Waiting for the arm64 run's approval: $url" ;;
+                  "completed startup_failure")
+                    echo "::error::arm64.yml did not start, $url: fix it or arm64-jobs.yml."
+                    exit 1 ;;
+                  completed*)
+                    echo "::error::arm64 run: $conclusion, $url. Re-run it, $rerun."
+                    exit 1 ;;
+                  *) echo "Waiting for the arm64 run ($status): $url" ;;
+                esac
+                # Closed unmerged only: a merged one's check should still
+                # say what arm64 found.
+                if [ "$(gh pr view "$PR" --json state -q .state || echo OPEN)" = CLOSED ]; then
+                  echo "The pull request is closed: no arm64 run needed."
+                  exit 0
+                fi
+              elif [ $((SECONDS - started)) -gt "$no_run_limit" ]; then
+                # A fork's pull request runs arm64 when labelled, not on its
+                # later pushes (see arm64.yml), so soon there will be none;
+                # one of this repository's always gets a run, if late.
+                echo "::error::No arm64 run tests $SHA: remove and re-add the ci/arm64 label, $rerun."
+                exit 1
+              else
+                echo "No arm64 run for $SHA yet."
+              fi
+            else
+              # API errors are retried, for over an hour in a row, so that a
+              # spent rate limit can reset.
+              failures=$((failures + 1))
+              if [ "$failures" -ge 35 ]; then
+                echo "::error::Listing the arm64 runs failed $failures times in a row."
+                exit 1
+              fi
+              echo "::warning::Listing the arm64 runs failed; trying again."
+            fi
+            # Just short of the job's 360 minutes, so that the message says
+            # what to do.
+            if [ $((SECONDS - started)) -gt $((350 * 60)) ]; then
+              echo "::error::Gave up waiting for the arm64 run: re-run this job once it passes."
+              exit 1
+            fi
+            sleep 120
+          done

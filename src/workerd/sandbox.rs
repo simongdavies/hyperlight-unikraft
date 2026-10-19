@@ -899,7 +899,7 @@ impl WorkerVersionSandbox {
         profile.binding_ms = Self::elapsed_ms(started);
         let responses = Responses::default();
         let started = Instant::now();
-        let (mut uninitialized, config) = crate::assemble_sandbox_with_embedded_kernel(
+        let (builder, config, mut host_functions) = crate::assemble_sandbox_with_embedded_kernel(
             kernel,
             &Some(rootfs.as_ref().into()),
             &Some("/bin/workerd-executor".into()),
@@ -910,12 +910,12 @@ impl WorkerVersionSandbox {
         )
         .map_err(|error| Self::initialization_failure("assemble", error, &profile))?;
         responses
-            .register(&mut uninitialized)
+            .register(&mut host_functions)
             .map_err(|error| Self::initialization_failure("assemble", error, &profile))?;
-        register_entropy(&mut uninitialized)
+        register_entropy(&mut host_functions)
             .map_err(|error| Self::initialization_failure("assemble", error, &profile))?;
         bundle_reader
-            .register(&mut uninitialized)
+            .register(&mut host_functions)
             .map_err(|error| Self::initialization_failure("assemble", error, &profile))?;
         let init_deadline =
             Instant::now()
@@ -926,17 +926,18 @@ impl WorkerVersionSandbox {
                     profile: profile.clone(),
                 })?;
         fetch_broker
-            .register(&mut uninitialized, fetch_broker.session(init_deadline))
+            .register(&mut host_functions, fetch_broker.session(init_deadline))
             .map_err(|error| Self::initialization_failure("assemble", error, &profile))?;
         timer_broker
-            .register(&mut uninitialized, timer_broker.session())
+            .register(&mut host_functions, timer_broker.session())
             .map_err(|error| Self::initialization_failure("assemble", error, &profile))?;
         profile.assemble_ms = Self::elapsed_ms(started);
         // Evolve's boot is trusted startup. The timed init call below is where
         // the executor loads the Worker; untrusted code must not run at boot.
         let started = Instant::now();
-        let sandbox = uninitialized
-            .evolve()
+        let sandbox = builder
+            .host_functions(host_functions)
+            .build()
             .map_err(|error| Self::initialization_failure("boot", error, &profile))?;
         let boot = config
             .absorb()
@@ -2280,6 +2281,9 @@ fn drive_call(app: &mut AppSandbox, name: &str, argument: String, deadline: Inst
     if !app.has_driver() {
         return Err(Error::State("snapshot has no executor driver".into()));
     }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let mut yielded = app.config.enter(&mut app.sandbox, name, argument)?;
     loop {
         match yielded {
@@ -2291,7 +2295,9 @@ fn drive_call(app: &mut AppSandbox, name: &str, argument: String, deadline: Inst
                 if remaining.is_zero() {
                     return Err(Error::Timeout);
                 }
-                yielded = app.step(remaining.min(Duration::from_millis(10)))?;
+                yielded = runtime
+                    .block_on(tokio::time::timeout(remaining, app.step()))
+                    .map_err(|_| Error::Timeout)??;
             }
         }
     }

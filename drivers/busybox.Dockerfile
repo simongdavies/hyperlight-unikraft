@@ -4,13 +4,15 @@
 # for the bash, agent and python-shell rootfs.  Building it here once — rather
 # than repeating the ~40-line build in each of those Dockerfiles — keeps the
 # BusyBox version, config and applet set in a single place.  Consumers do:
-#     COPY --from=hluk-busybox /lib/ld-musl-x86_64.so.1 /lib/ld-musl-x86_64.so.1
-#     COPY --from=hluk-busybox /busybox-root/ /
+#     ARG BUSYBOX=hluk-busybox
+#     FROM ${BUSYBOX} AS busybox
+#     COPY --from=busybox /busybox-root/ /
 # so this image must be built first (see `just build-busybox`, invoked by
 # `just build-rootfs` for those runtimes and by `just build-all-rootfs`).
-FROM alpine:3.20
+# An arm64 build is tagged hluk-busybox-arm64 and passed in as BUSYBOX.
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 
-RUN apk add --no-cache gcc musl-dev make perl linux-headers
+RUN apk add --no-cache gcc musl-dev make perl linux-headers patch
 
 ARG BUSYBOX_VERSION=1.36.1
 ARG BUSYBOX_SHA256=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
@@ -31,6 +33,12 @@ RUN set -eux; \
     mv "busybox-${BUSYBOX_VERSION}" /busybox-src
 
 WORKDIR /busybox-src
+
+# hush seeds $RANDOM when RANDOM is assigned, as bash does, so the bash
+# driver can reseed it in each guest restored from a snapshot
+# (docs/random.md).
+COPY drivers/busybox-hush-random-seed.patch /tmp/
+RUN patch -p1 < /tmp/busybox-hush-random-seed.patch
 
 # NOMMU + standalone/NOFORK shell so applets run without fork/exec; PIE so the
 # binary loads at the address Hyperlight maps it to.
@@ -71,3 +79,8 @@ RUN mkdir -p /busybox-root/bin /busybox-root/usr/bin \
 # Minimal /etc for the shell.
 RUN printf 'root:x:0:0:root:/root:/bin/sh\n' > /busybox-root/etc/passwd && \
     printf 'root:x:0:\n' > /busybox-root/etc/group
+
+# BusyBox is dynamically linked, so the tree carries musl's loader, which is
+# named for the architecture (x86_64, aarch64).
+RUN mkdir -p /busybox-root/lib && \
+    cp /lib/ld-musl-$(uname -m).so.1 /busybox-root/lib/

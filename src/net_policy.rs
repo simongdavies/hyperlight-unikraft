@@ -8,6 +8,8 @@
 //! - [`NetworkPolicy::AllowAll`] — all outbound connections permitted.
 //! - [`NetworkPolicy::AllowList`] — only listed hosts/IPs permitted.
 //! - [`NetworkPolicy::BlockList`] — all except listed hosts/IPs permitted.
+//! - [`NetworkPolicy::Filter`] — the embedder's [`NetworkFilter`] decides,
+//!   by name and port, each time it is asked.
 //!
 //! All variants refuse the cloud metadata addresses by default: the
 //! link-local ranges (169.254.0.0/16, fe80::/10), where Azure, AWS and GCP
@@ -16,9 +18,10 @@
 //! link-local one. Dedicated host-owned brokers may explicitly opt into
 //! these address classes; the raw hostsock path cannot.
 //!
-//! [`AllowList`] and [`BlockList`] additionally block loopback (127.0.0.0/8,
-//! ::1) because in the hostsock model a guest socket is a real host socket,
-//! and host-local services trust loopback without authentication.
+//! [`AllowList`], [`BlockList`] and [`Filter`] additionally block loopback (127.0.0.0/8,
+//! ::1), and the unspecified address (0.0.0.0, ::), which a connect sends
+//! to loopback, because in the hostsock model a guest socket is a real host
+//! socket, and host-local services trust loopback without authentication.
 //! [`NetworkPolicy::AllowAll`] permits loopback to support intra-guest server+client
 //! patterns (both endpoints are guest sockets on the host's loopback).
 //!
@@ -35,9 +38,13 @@
 //!   ask never obtains the address.
 //! - **The answer** (`learn_from_dns_answer`): under an allow list the
 //!   addresses the guest was told for a listed name are recorded, so the
-//!   connect that follows is recognised.
-//! - **The destination** (`allows`): the address of every connect and
-//!   sendto.  An allow list allows only what was listed, resolved when the
+//!   connect that follows is recognised; under a filter, with the name
+//!   they were given for, which the filter is asked about at the connect.
+//! - **The destination** (`allows`): the address of every TCP connect and
+//!   UDP send (connected or not).  UDP connect selects a peer and source
+//!   address without sending anything, so libc can use it for address-family
+//!   and routing probes, including loopback, without granting payload access.
+//!   An allow list allows only what was listed, resolved when the
 //!   list was built, or recorded from an answer; nothing is resolved on the
 //!   host's behalf, so a guest connecting to an address it was never given
 //!   is refused.  A block list refuses what was resolved when it was built
@@ -51,11 +58,12 @@
 //! cannot refuse an address it was never shown to belong to the name.  An
 //! embedder who needs a guarantee lists what is allowed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::{fmt, io, thread};
 
 use tracing::debug;
@@ -65,15 +73,15 @@ use tracing::debug;
 /// would be refused addresses it was rightly told.
 const MAX_LEARNED_IPS: usize = 4096;
 
-/// The most a block list waits for its names to resolve at a connect.  The
-/// lookup runs while the VM is stopped inside the host call, so it is
-/// bounded; a name that has not answered by then counts as blocked.
+/// The deadline for a block-list refresh. Async driving waits between VM
+/// entries; synchronous compatibility calls wait on the resolver channel.
+/// A name that has not answered by the deadline counts as blocked.
 const LOOKUP_DEADLINE: Duration = Duration::from_millis(250);
 
 /// The most resolver threads a block list may have running at once, across
-/// all connects.  A `std` name lookup cannot be cancelled and runs to
-/// completion even after the caller stops waiting, so without a cap a guest
-/// that floods connects while DNS is slow could pile them up without limit.
+/// all destination checks.  A `std` name lookup cannot be cancelled and
+/// runs to completion even after the caller stops waiting, so without a cap
+/// a guest that floods checks while DNS is slow could pile them up without limit.
 const MAX_INFLIGHT_LOOKUPS: usize = 32;
 
 /// Live resolver threads, counted against [`MAX_INFLIGHT_LOOKUPS`].
@@ -87,10 +95,11 @@ const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
 
 /// Controls which network destinations a guest sandbox can reach.
 ///
-/// By default, networking is **disabled** (no `net_*` host functions are
-/// registered).  Callers must opt in via the library API or the `--net`
-/// CLI flag.
+/// By default, networking is **disabled**: the `net_*` host functions
+/// refuse every `socket()` with `EACCES`.  Callers opt in via the library
+/// API or the `--net` CLI flag.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum NetworkPolicy {
     /// All outbound connections are allowed (no filtering).
     AllowAll,
@@ -98,6 +107,8 @@ pub enum NetworkPolicy {
     AllowList(AllowList),
     /// All connections are allowed *except* to the listed destinations.
     BlockList(BlockList),
+    /// The embedder's [`NetworkFilter`] decides, by name and port.
+    Filter(Filter),
 }
 
 impl NetworkPolicy {
@@ -106,6 +117,7 @@ impl NetworkPolicy {
             Self::AllowAll => return serde_json::json!({"kind": "allow_all"}),
             Self::AllowList(list) => ("allow_list", &list.allowed_ips, &list.hostnames),
             Self::BlockList(list) => ("block_list", &list.blocked_ips, &list.hostnames),
+            Self::Filter(_) => return serde_json::json!({"kind": "filter"}),
         };
         let mut ips: Vec<_> = ips.iter().map(|ip| canonical(*ip).to_string()).collect();
         ips.sort();
@@ -145,7 +157,7 @@ impl NetworkPolicy {
         if is_metadata(&ip) && !opt_ins.metadata {
             return false;
         }
-        if ip.is_loopback() && !opt_ins.loopback {
+        if is_host_local(&ip) && !opt_ins.loopback {
             return false;
         }
         if is_private(&ip) && !opt_ins.private {
@@ -153,65 +165,172 @@ impl NetworkPolicy {
         }
 
         match self {
-            // AllowAll — no filtering (loopback permitted for intra-guest
-            // server+client patterns in the hostsock model).
-            NetworkPolicy::AllowAll => true,
-            // AllowList/BlockList — also block loopback.  Host services
-            // trust loopback without auth, and in the hostsock model a
-            // guest socket is a real host socket, so a guest connecting to
-            // 127.0.0.1 reaches host-only services.
-            NetworkPolicy::AllowList(al) => {
-                (opt_ins.loopback || !ip.is_loopback())
-                    && (al.is_allowed(&ip)
-                        || (udp && addr.port() == 53 && dns_resolvers().contains(&ip)))
+            Self::AllowAll => true,
+            Self::AllowList(al) => {
+                al.is_allowed(&ip) || (udp && addr.port() == 53 && al.resolvers.contains(&ip))
             }
-            NetworkPolicy::BlockList(bl) => {
-                (opt_ins.loopback || !ip.is_loopback()) && !bl.blocks(&ip)
+            Self::BlockList(bl) => {
+                if bl.blocked_ips.contains(&ip) {
+                    return false;
+                }
+                if bl.hostnames.is_empty() {
+                    return true;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let Some(mut pending) = start_lookups(&bl.hostnames, move |name, ips| {
+                    let _ = tx.send((name, ips));
+                }) else {
+                    return false;
+                };
+                let deadline = std::time::Instant::now() + LOOKUP_DEADLINE;
+                while pending > 0 {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    match rx.recv_timeout(remaining) {
+                        Ok((_, Ok(ips))) if ips.contains(&ip) => return false,
+                        Ok((_, Ok(_))) => pending -= 1,
+                        Ok((name, Err(error))) => {
+                            debug!(%name, error = %error, "block list: lookup failed; refusing");
+                            return false;
+                        }
+                        Err(_) => {
+                            debug!(
+                                "block list: lookup disconnected or past its deadline; refusing"
+                            );
+                            return false;
+                        }
+                    }
+                }
+                true
             }
+            Self::Filter(f) => f.allows(SocketAddr::new(ip, addr.port()), udp),
         }
     }
 
     pub(crate) fn allows_hostname(&self, hostname: &str) -> bool {
         match self {
-            NetworkPolicy::AllowAll => true,
-            NetworkPolicy::AllowList(allow) => names_contain(&allow.hostnames, hostname),
-            NetworkPolicy::BlockList(block) => !names_contain(&block.hostnames, hostname),
+            Self::AllowAll => true,
+            Self::AllowList(allow) => names_contain(&allow.hostnames, hostname),
+            Self::BlockList(block) => !names_contain(&block.hostnames, hostname),
+            Self::Filter(filter) => filter.allows_name(&normalize_name(hostname)),
         }
+    }
+
+    /// `None` means a block-list hostname needs a fresh lookup.
+    pub(crate) fn allows_now(&self, addr: &SocketAddr, udp: bool) -> Option<bool> {
+        let ip = canonical(addr.ip());
+        if is_metadata(&ip) {
+            return Some(false);
+        }
+        Some(match self {
+            Self::AllowAll => true,
+            Self::AllowList(al) => {
+                !is_host_local(&ip)
+                    && (al.is_allowed(&ip)
+                        || (udp && addr.port() == 53 && al.resolvers.contains(&ip)))
+            }
+            Self::BlockList(bl) => {
+                if is_host_local(&ip) || bl.blocked_ips.contains(&ip) {
+                    false
+                } else if bl.hostnames.is_empty() {
+                    true
+                } else {
+                    return None;
+                }
+            }
+            Self::Filter(f) => {
+                !is_host_local(&ip) && f.allows(SocketAddr::new(ip, addr.port()), udp)
+            }
+        })
+    }
+
+    pub(crate) async fn allows_async(&self, addr: &SocketAddr, udp: bool) -> bool {
+        if let Some(allowed) = self.allows_now(addr, udp) {
+            return allowed;
+        }
+        let Self::BlockList(list) = self else {
+            unreachable!()
+        };
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let Some(pending) = start_lookups(&list.hostnames, move |name, ips| {
+            // A cancelled or timed-out check no longer needs the answer.
+            let _ = tx.unbounded_send((name, ips));
+        }) else {
+            return false;
+        };
+        allow_after_lookups(rx, pending, canonical(addr.ip())).await
     }
 
     /// Whether the guest may send `data`, a DNS message bound for port 53.
     /// Under an allow list every question must name a listed host; under a
-    /// block list none may name a blocked one.  Anything that is not a
-    /// well-formed query is refused under either: nothing else has
-    /// business on port 53.
+    /// block list none may name a blocked one; under a filter it must
+    /// allow every name asked.  Anything that is not a well-formed query
+    /// is refused under any of them: nothing else has business on port 53.
     pub(crate) fn allows_query(&self, data: &[u8]) -> bool {
-        let names = match self {
-            NetworkPolicy::AllowAll => return true,
-            NetworkPolicy::AllowList(al) => &al.hostnames,
-            NetworkPolicy::BlockList(bl) => &bl.hostnames,
-        };
+        if let NetworkPolicy::AllowAll = self {
+            return true;
+        }
         let Some(questions) = dns_question_names(data) else {
             return false;
         };
         match self {
             NetworkPolicy::AllowAll => true,
-            NetworkPolicy::AllowList(_) => questions.iter().all(|q| names_contain(names, q)),
-            NetworkPolicy::BlockList(_) => !questions.iter().any(|q| names_contain(names, q)),
+            NetworkPolicy::AllowList(al) => {
+                questions.iter().all(|q| names_contain(&al.hostnames, q))
+            }
+            NetworkPolicy::BlockList(bl) => {
+                !questions.iter().any(|q| names_contain(&bl.hostnames, q))
+            }
+            NetworkPolicy::Filter(f) => questions.iter().all(|q| f.allows_name(&normalize_name(q))),
         }
     }
 
-    /// Record, under an allow list, the addresses a DNS answer gives for a
-    /// listed name, so the connect that follows is recognised.  Only an
-    /// answer from a resolver the guest may ask counts: a datagram from
-    /// anywhere else claiming to be one teaches nothing.
+    /// Record the addresses a DNS answer gives for a name the policy lets
+    /// the guest reach, so the connect that follows is recognised: under
+    /// an allow list, for a listed name; under a filter, for any name it
+    /// allows, with the name, which the filter is asked about at the
+    /// connect.  Only an answer from a resolver the guest may ask counts: a
+    /// datagram from anywhere else claiming to be one teaches nothing.
     pub(crate) fn learn_from_dns_answer(&self, from: SocketAddr, data: &[u8]) {
-        if let NetworkPolicy::AllowList(al) = self
-            && from.port() == 53
-            && dns_resolvers().contains(&canonical(from.ip()))
-        {
-            learn_ips_from_dns_response(data, al);
+        if from.port() != 53 {
+            return;
+        }
+        let from = canonical(from.ip());
+        match self {
+            NetworkPolicy::AllowList(al) if al.resolvers.contains(&from) => {
+                if let Some((name, ips)) = dns_answer_ips(data)
+                    && names_contain(&al.hostnames, &name)
+                {
+                    ips.into_iter().for_each(|ip| al.learn_ip(ip));
+                }
+            }
+            NetworkPolicy::Filter(f) if f.resolvers.contains(&from) => {
+                if let Some((name, ips)) = dns_answer_ips(data) {
+                    let name = normalize_name(&name);
+                    if f.allows_name(&name) {
+                        f.learn(&name, ips);
+                    }
+                }
+            }
+            _ => {}
         }
     }
+
+    /// Also let the guest ask DNS of `ips`, the nameservers of the
+    /// `resolv.conf` it was given, under the policies that limit which
+    /// resolvers it may ask.
+    pub(crate) fn exempt_resolvers(&self, ips: Vec<IpAddr>) {
+        match self {
+            NetworkPolicy::AllowList(al) => al.exempt_resolvers(ips),
+            NetworkPolicy::Filter(f) => f.exempt_resolvers(ips),
+            NetworkPolicy::AllowAll | NetworkPolicy::BlockList(_) => {}
+        }
+    }
+}
+
+/// A name as a DNS question spells it, the way a [`NetworkFilter`] is
+/// given it: in lower case, without the trailing dot.
+fn normalize_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Whether `name`, as a DNS question spells it, is one of `names`: the
@@ -224,11 +343,21 @@ fn names_contain(names: &[String], name: &str) -> bool {
 }
 
 /// The IPv4 address behind an IPv4-mapped IPv6 one, else the address as is.
+/// A destination is judged in this form, so every address it is compared
+/// with is kept in it too: a list's entries, what a blocked name resolves
+/// to, what a resolver answers and the resolvers themselves.
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     }
+}
+
+/// Whether a connection to `ip` stays on the host: loopback, or the
+/// unspecified address (`0.0.0.0`, `::`), which a connect sends to
+/// loopback.
+fn is_host_local(ip: &IpAddr) -> bool {
+    ip.is_loopback() || ip.is_unspecified()
 }
 
 /// Whether `ip` is a cloud metadata address, refused by default:
@@ -290,10 +419,11 @@ impl std::error::Error for ResolveError {
     }
 }
 
-/// Resolve every entry: IP literals as they are, hostnames through the
-/// system resolver.  Returns the addresses and the hostnames among the
-/// entries; the hostnames decide which DNS questions the guest may send,
-/// and a block list looks them up again at each connect.
+/// Resolve every entry: IP literals as they are (an IPv4-mapped one as its
+/// IPv4 address), hostnames through the system resolver.  Returns the
+/// addresses and the hostnames among the entries; the hostnames decide
+/// which DNS questions the guest may send, and a block list looks them up
+/// again at each TCP connect or UDP send.
 fn resolve_entries(
     entries: &[impl AsRef<str>],
 ) -> Result<(HashSet<IpAddr>, Vec<String>), ResolveError> {
@@ -302,7 +432,7 @@ fn resolve_entries(
     for entry in entries {
         let entry = entry.as_ref();
         if let Ok(ip) = entry.parse::<IpAddr>() {
-            ips.insert(ip);
+            ips.insert(canonical(ip));
             continue;
         }
         let addrs = (entry, 0u16).to_socket_addrs().map_err(|e| ResolveError {
@@ -311,7 +441,7 @@ fn resolve_entries(
         })?;
         let mut found = false;
         for sa in addrs {
-            ips.insert(sa.ip());
+            ips.insert(canonical(sa.ip()));
             found = true;
         }
         if !found {
@@ -338,6 +468,7 @@ pub struct AllowList {
     allowed_ips: HashSet<IpAddr>,
     hostnames: Vec<String>,
     learned_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    resolvers: Resolvers,
 }
 
 impl AllowList {
@@ -352,7 +483,24 @@ impl AllowList {
             allowed_ips,
             hostnames,
             learned_ips: Arc::new(Mutex::new(HashSet::new())),
+            resolvers: Resolvers::default(),
         })
+    }
+
+    /// An allow list that lists nothing: no destination is reachable.
+    pub fn empty() -> Self {
+        Self {
+            allowed_ips: HashSet::new(),
+            hostnames: Vec::new(),
+            learned_ips: Arc::new(Mutex::new(HashSet::new())),
+            resolvers: Resolvers::default(),
+        }
+    }
+
+    /// Also treat `ips` as DNS resolvers the guest may ask: the nameservers
+    /// of the `resolv.conf` it was given (see `resolv_conf_nameservers`).
+    pub fn exempt_resolvers(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        self.resolvers.extend(ips);
     }
 
     fn is_allowed(&self, ip: &IpAddr) -> bool {
@@ -369,8 +517,171 @@ impl AllowList {
         if let Ok(mut learned) = self.learned_ips.lock()
             && learned.len() < MAX_LEARNED_IPS
         {
-            learned.insert(ip);
+            learned.insert(canonical(ip));
         }
+    }
+}
+
+// ── Resolvers ──────────────────────────────────────────────────────
+
+/// The resolvers a guest may ask on port 53 under an allow list or a
+/// filter: the host's own, the well-known public ones, and those the guest
+/// was given (its `/etc/resolv.conf`).
+#[derive(Clone, Debug, Default)]
+struct Resolvers(Arc<Mutex<HashSet<IpAddr>>>);
+
+impl Resolvers {
+    fn extend(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        if let Ok(mut resolvers) = self.0.lock() {
+            resolvers.extend(ips.into_iter().map(canonical));
+        }
+    }
+
+    fn contains(&self, ip: &IpAddr) -> bool {
+        dns_resolvers().contains(ip) || self.0.lock().is_ok_and(|given| given.contains(ip))
+    }
+}
+
+// ── Filter ─────────────────────────────────────────────────────────
+
+/// Most names recorded for one address.  Hosts behind one CDN share
+/// addresses; past this the first names seen are the ones that count.
+const MAX_NAMES_PER_IP: usize = 16;
+
+/// Decides what a guest under [`NetworkPolicy::Filter`] may reach.
+///
+/// The guest resolves names itself and connects to addresses, so the host
+/// sees a name only in a DNS question.  The filter is asked twice:
+/// whether the guest may ask about a name ([`allows_name`]), and whether
+/// it may connect or send to an address ([`allows`]), given the names DNS
+/// told it the address belongs to.  Both are asked each time, so a filter
+/// whose answers change (an allow list the embedder edits while the guest
+/// runs) takes effect at the next question, TCP connect or UDP send,
+/// without a re-boot.
+///
+/// Both run while the guest is stopped in a host call: they should answer
+/// from memory, not the network, and must not call into the sandbox.  A
+/// panic in either counts as a refusal.  `allows_name` is asked again when
+/// an answer arrives, before its addresses are credited to the name, so it
+/// may be asked more than once per lookup.  Loopback, the unspecified
+/// address and the cloud metadata addresses are refused before the filter
+/// is asked, and questions to the resolvers an allow list exempts are
+/// allowed, as under [`NetworkPolicy::AllowList`].
+///
+/// [`allows_name`]: NetworkFilter::allows_name
+/// [`allows`]: NetworkFilter::allows
+pub trait NetworkFilter: Send + Sync {
+    /// Whether the guest may ask DNS about `name`, in lower case and
+    /// without a trailing dot.  A name refused here is never resolved, so
+    /// the guest has no address for it.
+    fn allows_name(&self, name: &str) -> bool;
+
+    /// Whether the guest may TCP-connect or send a datagram to `destination`.
+    fn allows(&self, destination: &Destination<'_>) -> bool;
+}
+
+/// A destination a [`NetworkFilter`] is asked about.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Destination<'a> {
+    /// The address, IPv4-mapped IPv6 given as IPv4.
+    pub addr: SocketAddr,
+    /// Whether the socket is a UDP one.
+    pub udp: bool,
+    /// The names the guest was told `addr` belongs to, from the answers
+    /// to questions [`NetworkFilter::allows_name`] allowed, in lower case;
+    /// empty for an address the guest did not get from DNS (a literal).
+    pub names: &'a [String],
+}
+
+impl<'a> Destination<'a> {
+    /// A destination as the host describes it to the filter, for an
+    /// embedder testing its own.
+    pub fn new(addr: SocketAddr, udp: bool, names: &'a [String]) -> Self {
+        Self { addr, udp, names }
+    }
+}
+
+/// A [`NetworkFilter`] with what the host records for it: the names DNS
+/// gave each address, and the resolvers the guest may ask.
+///
+/// Clones share that record, so give each sandbox a `Filter` of its own;
+/// [`Filter::from_arc`] shares the embedder's rules between them.
+#[derive(Clone)]
+pub struct Filter {
+    filter: Arc<dyn NetworkFilter>,
+    learned: Arc<Mutex<HashMap<IpAddr, Vec<String>>>>,
+    resolvers: Resolvers,
+}
+
+impl Filter {
+    pub fn new(filter: impl NetworkFilter + 'static) -> Self {
+        Self::from_arc(Arc::new(filter))
+    }
+
+    /// A filter the embedder keeps a handle on, to change what it allows.
+    pub fn from_arc(filter: Arc<dyn NetworkFilter>) -> Self {
+        Self {
+            filter,
+            learned: Arc::default(),
+            resolvers: Resolvers::default(),
+        }
+    }
+
+    /// Also treat `ips` as DNS resolvers the guest may ask, as
+    /// [`AllowList::exempt_resolvers`] does.
+    pub fn exempt_resolvers(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        self.resolvers.extend(ips);
+    }
+
+    fn allows(&self, addr: SocketAddr, udp: bool) -> bool {
+        if udp && addr.port() == 53 && self.resolvers.contains(&addr.ip()) {
+            return true;
+        }
+        // Copied out, so the embedder's filter runs with no lock held.
+        let names = self
+            .learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr.ip())
+            .cloned()
+            .unwrap_or_default();
+        ask(|| self.filter.allows(&Destination::new(addr, udp, &names)))
+    }
+
+    fn allows_name(&self, name: &str) -> bool {
+        ask(|| self.filter.allows_name(name))
+    }
+
+    fn learn(&self, name: &str, ips: Vec<IpAddr>) {
+        let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        for ip in ips {
+            let ip = canonical(ip);
+            if !learned.contains_key(&ip) && learned.len() >= MAX_LEARNED_IPS {
+                continue;
+            }
+            let names = learned.entry(ip).or_default();
+            if names.len() < MAX_NAMES_PER_IP && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+}
+
+/// The embedder's answer, a panic counting as a refusal: it unwinds
+/// through no host call, which would end the sandbox.
+fn ask(question: impl FnOnce() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(question)).unwrap_or(false)
+}
+
+impl fmt::Debug for Filter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not waiting: this may be formatted from inside a filter's answer.
+        let learned = self.learned.try_lock().map(|l| l.len()).ok();
+        f.debug_struct("Filter")
+            .field("learned_ips", &learned)
+            .field("resolvers", &self.resolvers)
+            .finish_non_exhaustive()
     }
 }
 
@@ -380,7 +691,7 @@ impl AllowList {
 ///
 /// Like [`AllowList`], stores both literal IPs and hostnames.  The
 /// hostnames decide which DNS questions the guest may not ask, and are
-/// looked up again at every connect (see [`BlockList::blocks`]) for the
+/// looked up asynchronously again at every TCP connect or UDP send for the
 /// guest that has an address without asking.
 #[derive(Clone, Debug)]
 pub struct BlockList {
@@ -399,30 +710,55 @@ impl BlockList {
             hostnames,
         })
     }
+}
 
-    /// Whether `ip` is blocked: listed or resolved at build time, or what
-    /// a blocked name resolves to now.  The lookup is bounded by
-    /// [`LOOKUP_DEADLINE`], and a name that fails to resolve or runs late
-    /// counts as blocked: when the list cannot tell, it refuses.
-    fn blocks(&self, ip: &IpAddr) -> bool {
-        if self.blocked_ips.contains(ip) {
-            return true;
+type LookupAnswer = (String, io::Result<HashSet<IpAddr>>);
+
+async fn allow_after_lookups(
+    mut rx: futures::channel::mpsc::UnboundedReceiver<LookupAnswer>,
+    mut pending: usize,
+    ip: IpAddr,
+) -> bool {
+    use futures::StreamExt;
+    let deadline = tokio::time::sleep(LOOKUP_DEADLINE);
+    tokio::pin!(deadline);
+    while pending > 0 {
+        tokio::select! {
+            result = rx.next() => match result {
+                Some((_, Ok(ips))) if ips.contains(&ip) => return false,
+                Some((_, Ok(_))) => pending -= 1,
+                Some((name, Err(e))) => {
+                    debug!(%name, error = %e, "block list: lookup failed; refusing");
+                    return false;
+                }
+                None => {
+                    debug!("block list: resolver disconnected; refusing");
+                    return false;
+                }
+            },
+            _ = &mut deadline => {
+                debug!("block list: lookup past its deadline; refusing");
+                return false;
+            }
         }
-        // No answer in time, or none at all: refuse.
-        resolves_to_now(&self.hostnames, ip).unwrap_or(true)
+    }
+    true
+}
+
+struct LookupSlot;
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        INFLIGHT_LOOKUPS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// Whether one of `names` resolves to `ip` at this moment.  Every name is
-/// looked up at once, each on its own thread since the resolver has no
-/// deadline of its own, and the answer is `None` when any lookup fails or
-/// outlives [`LOOKUP_DEADLINE`].
-fn resolves_to_now(names: &[String], ip: &IpAddr) -> Option<bool> {
-    if names.is_empty() {
-        return Some(false);
-    }
-    let (tx, rx) = mpsc::channel();
-    let mut spawned = 0usize;
+fn start_lookups(
+    names: &[String],
+    send: impl Fn(String, io::Result<HashSet<IpAddr>>) + Send + Sync + 'static,
+) -> Option<usize> {
+    let send = Arc::new(send);
+    let mut spawned = 0;
     for name in names {
         // Bound the resolver threads a guest can have running at once.  A
         // lookup cannot be cancelled and runs to completion even after we
@@ -434,34 +770,22 @@ fn resolves_to_now(names: &[String], ip: &IpAddr) -> Option<bool> {
             debug!("block list: resolver thread cap reached; refusing");
             return None;
         }
-        let (tx, name) = (tx.clone(), name.clone());
-        thread::spawn(move || {
+        let slot = LookupSlot;
+        let (send, name) = (send.clone(), name.clone());
+        let result = thread::Builder::new().spawn(move || {
+            let _slot = slot;
             let ips = (name.as_str(), 0u16)
                 .to_socket_addrs()
-                .map(|addrs| addrs.map(|a| a.ip()).collect::<HashSet<_>>());
-            let _ = tx.send((name, ips));
-            INFLIGHT_LOOKUPS.fetch_sub(1, Ordering::Relaxed);
+                .map(|addrs| addrs.map(|a| canonical(a.ip())).collect::<HashSet<_>>());
+            send(name, ips);
         });
+        if let Err(e) = result {
+            debug!(error = %e, "block list: cannot start resolver; refusing");
+            return None;
+        }
         spawned += 1;
     }
-    drop(tx);
-    let deadline = Instant::now() + LOOKUP_DEADLINE;
-    let mut pending = spawned;
-    while pending > 0 {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok((_, Ok(ips))) if ips.contains(ip) => return Some(true),
-            Ok((_, Ok(_))) => pending -= 1,
-            Ok((name, Err(e))) => {
-                debug!(%name, error = %e, "block list: lookup failed; refusing");
-                return None;
-            }
-            Err(_) => {
-                debug!("block list: lookup past its deadline; refusing");
-                return None;
-            }
-        }
-    }
-    Some(false)
+    Some(spawned)
 }
 
 // ── ListenPorts ────────────────────────────────────────────────────
@@ -469,28 +793,61 @@ fn resolves_to_now(names: &[String], ip: &IpAddr) -> Option<bool> {
 /// Controls which ports a guest may bind to for inbound connections.
 ///
 /// Orthogonal to [`NetworkPolicy`] (which governs *outbound* destinations).
-/// Without a `ListenPorts` allowlist, `net_bind` rejects every call
-/// (outbound-only mode).
+/// Without a `ListenPorts` allowlist, `net_bind` rejects every call but
+/// an ephemeral one (port 0), a bind that only picks a source port
+/// included: the guest can serve only on a port the host picks.  Single
+/// ports, ranges and "every port" compose:
+/// [`ListenPorts::all`] is for an embedder whose own boundary, such as a
+/// container's network namespace, already scopes what the guest exposes.
 #[derive(Clone, Debug)]
 pub struct ListenPorts {
+    all: bool,
     ports: HashSet<u16>,
+    ranges: Vec<RangeInclusive<u16>>,
 }
 
 impl ListenPorts {
     /// Create from an iterator of port numbers.
     pub fn from_ports(ports: impl IntoIterator<Item = u16>) -> Self {
         Self {
+            all: false,
             ports: ports.into_iter().collect(),
+            ranges: Vec::new(),
         }
     }
 
+    /// Every port: the guest may bind any of them.
+    pub fn all() -> Self {
+        Self {
+            all: true,
+            ports: HashSet::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Also permit every port in `range`.
+    pub fn with_range(mut self, range: RangeInclusive<u16>) -> Self {
+        self.ranges.push(range);
+        self
+    }
+
     /// Whether the guest may bind `port`.
-    pub(crate) fn allows(&self, port: u16) -> bool {
-        self.ports.contains(&port)
+    pub fn allows(&self, port: u16) -> bool {
+        self.all || self.ports.contains(&port) || self.ranges.iter().any(|r| r.contains(&port))
     }
 }
 
 // ── DNS resolver exemption ─────────────────────────────────────────
+
+/// The `nameserver` addresses of a `resolv.conf`.
+pub(crate) fn resolv_conf_nameservers(content: &str) -> Vec<IpAddr> {
+    content
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        .collect()
+}
 
 /// DNS resolver IPs that the AllowList auto-exempts on port 53.
 ///
@@ -510,15 +867,7 @@ fn dns_resolvers() -> &'static HashSet<IpAddr> {
         #[cfg(unix)]
         {
             if let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") {
-                for line in contents.lines() {
-                    let line = line.trim();
-                    if let Some(rest) = line.strip_prefix("nameserver")
-                        && let Some(ip_str) = rest.split_whitespace().next()
-                        && let Ok(ip) = ip_str.parse::<IpAddr>()
-                    {
-                        set.insert(ip);
-                    }
-                }
+                set.extend(resolv_conf_nameservers(&contents));
             }
         }
         #[cfg(windows)]
@@ -544,7 +893,7 @@ fn dns_resolvers() -> &'static HashSet<IpAddr> {
                 }
             }
         }
-        set
+        set.into_iter().map(canonical).collect()
     })
 }
 
@@ -582,78 +931,78 @@ pub(crate) fn dns_question_names(data: &[u8]) -> Option<Vec<String>> {
 
 // ── DNS response IP learning ───────────────────────────────────────
 
-/// Extract IPs from a DNS response for hostnames that match the allow list.
-/// Minimal parser — handles standard A (type 1) and AAAA (type 28) answers.
-fn learn_ips_from_dns_response(data: &[u8], al: &AllowList) {
+/// The name a DNS response answers and the addresses it gives for it, or
+/// `None` if `data` is no response with answers.  Minimal parser: handles
+/// standard A (type 1) and AAAA (type 28) answers, and credits every one to
+/// the name asked, through any CNAME chain.
+pub(crate) fn dns_answer_ips(data: &[u8]) -> Option<(String, Vec<IpAddr>)> {
     if data.len() < 12 {
-        return;
+        return None;
     }
     let flags = u16::from_be_bytes([data[2], data[3]]);
     let is_response = (flags & 0x8000) != 0;
     if !is_response {
-        return;
+        return None;
     }
     let qdcount = u16::from_be_bytes([data[4], data[5]]) as usize;
     let ancount = u16::from_be_bytes([data[6], data[7]]) as usize;
     if qdcount == 0 || ancount == 0 {
-        return;
+        return None;
     }
 
     // Parse question section to extract the queried name.
     let mut pos = 12;
-    let qname = match dns_read_name(data, &mut pos) {
-        Some(n) => n,
-        None => return,
-    };
+    let qname = dns_read_name(data, &mut pos)?;
     // Skip QTYPE (2) + QCLASS (2)
     pos += 4;
     if pos > data.len() {
-        return;
+        return None;
     }
 
-    // Check if the queried name matches any allowed hostname.
-    let qname_lower = qname.to_lowercase();
-    let is_allowed_host = names_contain(&al.hostnames, &qname_lower);
-    if !is_allowed_host {
-        return;
-    }
-
-    // Parse answer records and learn IPs.
+    // Parse answer records; a malformed one ends the list.
+    let mut ips = Vec::new();
     for _ in 0..ancount {
-        if dns_read_name(data, &mut pos).is_none() {
-            return;
-        }
-        if pos + 10 > data.len() {
-            return;
+        if dns_read_name(data, &mut pos).is_none() || pos + 10 > data.len() {
+            break;
         }
         let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
         let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
         pos += 10;
         if pos + rdlen > data.len() {
-            return;
+            break;
         }
         match rtype {
             1 if rdlen == 4 => {
-                let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                ips.push(IpAddr::V4(std::net::Ipv4Addr::new(
                     data[pos],
                     data[pos + 1],
                     data[pos + 2],
                     data[pos + 3],
-                ));
-                al.learn_ip(ip);
+                )));
             }
             28 if rdlen == 16 => {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&data[pos..pos + 16]);
-                al.learn_ip(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+                ips.push(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
             }
             _ => {}
         }
         pos += rdlen;
     }
+    Some((qname, ips))
 }
 
+/// Longest name, in its dotted text form, that DNS carries (RFC 1035's
+/// 255 octets on the wire).
+const MAX_NAME_LEN: usize = 253;
+
 /// Read a DNS name at `pos`, advancing pos past it.
+///
+/// Only a name a resolver could be asked about reads: at most
+/// [`MAX_NAME_LEN`] characters, in labels of printable ASCII with no dot of
+/// their own, so two names on the wire never read as the same text (the
+/// label `a.b` as the two labels `a` and `b`), and a forged message cannot
+/// make a long one out of a compression loop.
 fn dns_read_name(data: &[u8], pos: &mut usize) -> Option<String> {
     let mut name = String::new();
     let mut p = *pos;
@@ -685,14 +1034,26 @@ fn dns_read_name(data: &[u8], pos: &mut usize) -> Option<String> {
             p = offset;
             continue;
         }
+        // 0x40 and 0x80: extended and reserved label types, not a length.
+        if len & 0xC0 != 0 {
+            return None;
+        }
         p += 1;
         if p + len > data.len() {
+            return None;
+        }
+        let label = &data[p..p + len];
+        if !label.iter().all(|b| b.is_ascii_graphic() && *b != b'.') {
             return None;
         }
         if !name.is_empty() {
             name.push('.');
         }
-        name.push_str(&String::from_utf8_lossy(&data[p..p + len]));
+        if name.len() + len > MAX_NAME_LEN {
+            return None;
+        }
+        // Printable ASCII, checked above.
+        name.extend(label.iter().map(|&b| char::from(b)));
         p += len;
     }
     if jumped {
@@ -707,25 +1068,111 @@ fn dns_read_name(data: &[u8], pos: &mut usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
-    #[test]
-    fn allowall_permits_normal_address() {
-        let policy = NetworkPolicy::AllowAll;
-        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
-        assert!(policy.allows(&addr, false));
+    #[tokio::test]
+    async fn asynchronous_policy_preserves_address_and_protocol_decisions() {
+        let policies = [
+            (NetworkPolicy::AllowAll, [true, true, true, false, true]),
+            (
+                NetworkPolicy::AllowList(AllowList::from_hosts(&["192.0.2.1"]).unwrap()),
+                [true, false, false, false, false],
+            ),
+            (
+                NetworkPolicy::BlockList(BlockList::from_hosts(&["192.0.2.1"]).unwrap()),
+                [false, true, false, false, false],
+            ),
+            (
+                NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
+                [true, true, false, false, false],
+            ),
+        ];
+        for (policy, expected) in policies {
+            for (addr, expected) in [
+                "192.0.2.1:80",
+                "192.0.2.2:53",
+                "127.0.0.1:80",
+                "169.254.169.254:80",
+                "[::ffff:127.0.0.1]:80",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                let addr = addr.parse().unwrap();
+                for udp in [false, true] {
+                    assert_eq!(policy.allows_async(&addr, udp).await, expected);
+                }
+            }
+        }
     }
 
-    #[test]
-    fn allowall_blocks_link_local() {
+    #[tokio::test]
+    async fn slow_lookup_deadline_does_not_block_other_futures() {
+        let (_tx, rx) = futures::channel::mpsc::unbounded();
+        let ip = "192.0.2.1".parse().unwrap();
+        let start = Instant::now();
+        let tick = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                start.elapsed() < LOOKUP_DEADLINE,
+                "resolver blocked the executor"
+            );
+        };
+        let (allowed, ()) = tokio::join!(allow_after_lookups(rx, 1, ip), tick);
+        assert!(!allowed);
+        assert!(start.elapsed() >= LOOKUP_DEADLINE);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn async_lookup_errors_matches_and_cancellation_fail_closed() {
+        use futures::FutureExt;
+        let ip = "192.0.2.1".parse().unwrap();
+        for answer in [
+            Err(io::Error::other("resolver failed")),
+            Ok(HashSet::from([ip])),
+        ] {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            tx.unbounded_send(("test".into(), answer)).unwrap();
+            assert!(!allow_after_lookups(rx, 1, ip).await);
+        }
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        drop(tx);
+        assert!(!allow_after_lookups(rx, 1, ip).await);
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        assert!(allow_after_lookups(rx, 1, ip).now_or_never().is_none());
+        assert!(
+            tx.is_closed(),
+            "cancelled lookups must discard subsequent answers"
+        );
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send((
+            "test".into(),
+            Ok(HashSet::from(["192.0.2.2".parse().unwrap()])),
+        ))
+        .unwrap();
+        assert!(allow_after_lookups(rx, 1, ip).await);
+    }
+
+    #[tokio::test]
+    async fn allowall_permits_normal_address() {
+        let policy = NetworkPolicy::AllowAll;
+        let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        assert!(policy.allows_async(&addr, false).await);
+    }
+
+    #[tokio::test]
+    async fn allowall_blocks_link_local() {
         let policy = NetworkPolicy::AllowAll;
         let addr: SocketAddr = "169.254.169.254:80".parse().unwrap();
-        assert!(!policy.allows(&addr, false));
+        assert!(!policy.allows_async(&addr, false).await);
     }
 
     /// The metadata addresses, IPv4 and IPv6, under every policy.
-    #[test]
-    fn metadata_addresses_are_refused_under_every_policy() {
+    #[tokio::test]
+    async fn metadata_addresses_are_refused_under_every_policy() {
         let policies = [
             NetworkPolicy::AllowAll,
             NetworkPolicy::AllowList(AllowList::from_hosts(&["fd00:ec2::254"]).unwrap()),
@@ -735,7 +1182,7 @@ mod tests {
             let addr: SocketAddr = addr.parse().unwrap();
             for policy in &policies {
                 assert!(
-                    !policy.allows(&addr, false),
+                    !policy.allows_async(&addr, false).await,
                     "{addr} allowed under {policy:?}"
                 );
             }
@@ -800,12 +1247,12 @@ mod tests {
     /// The allow list lets DNS through to a known resolver on port 53, but
     /// only on UDP: a TCP connection there would carry questions the
     /// question check does not read.
-    #[test]
-    fn dns_exemption_is_udp_only() {
+    #[tokio::test]
+    async fn dns_exemption_is_udp_only() {
         let al = NetworkPolicy::AllowList(AllowList::from_hosts(&["93.184.216.34"]).unwrap());
         let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
-        assert!(al.allows(&resolver, true));
-        assert!(!al.allows(&resolver, false));
+        assert!(al.allows_async(&resolver, true).await);
+        assert!(!al.allows_async(&resolver, false).await);
     }
 
     /// Under an allow list the guest may ask DNS about listed names only;
@@ -837,46 +1284,55 @@ mod tests {
 
     /// The addresses an answer gives for a listed name are recorded, and
     /// only those: an answer for another name teaches nothing.
-    #[test]
-    fn allowlist_records_addresses_from_answers() {
+    #[tokio::test]
+    async fn allowlist_records_addresses_from_answers() {
         let al = NetworkPolicy::AllowList(AllowList::from_hosts(&["localhost"]).unwrap());
         let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let stranger: SocketAddr = "198.51.100.1:53".parse().unwrap();
         let told: SocketAddr = "203.0.113.9:443".parse().unwrap();
         let other: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
-        assert!(!al.allows(&told, false));
+        assert!(!al.allows_async(&told, false).await);
         // An answer from somewhere that is not a resolver teaches nothing.
         al.learn_from_dns_answer(stranger, &dns_answer("localhost", told.ip()));
-        assert!(!al.allows(&told, false));
+        assert!(!al.allows_async(&told, false).await);
         al.learn_from_dns_answer(resolver, &dns_answer("localhost", told.ip()));
-        assert!(al.allows(&told, false));
+        assert!(al.allows_async(&told, false).await);
         al.learn_from_dns_answer(resolver, &dns_answer("example.com", other.ip()));
-        assert!(!al.allows(&other, false));
+        assert!(!al.allows_async(&other, false).await);
         al.learn_from_dns_answer(resolver, &dns_answer("LOCALHOST", other.ip()));
-        assert!(al.allows(&other, false));
+        assert!(al.allows_async(&other, false).await);
         // A block list records nothing.
         let bl = NetworkPolicy::BlockList(BlockList::from_hosts(&["1.2.3.4"]).unwrap());
         bl.learn_from_dns_answer(resolver, &dns_answer("localhost", told.ip()));
-        assert!(bl.allows(&told, false));
+        assert!(bl.allows_async(&told, false).await);
     }
 
     /// A block list refuses what a blocked name resolves to now, for the
     /// guest that connects to an address without asking.
-    #[test]
-    fn blocklist_blocks_what_a_name_resolves_to_now() {
-        let bl = BlockList::from_hosts(&["localhost"]).unwrap();
-        assert!(bl.blocks(&"127.0.0.1".parse().unwrap()));
-        assert!(!bl.blocks(&"203.0.113.9".parse().unwrap()));
+    #[tokio::test]
+    async fn blocklist_blocks_what_a_name_resolves_to_now() {
+        let bl = NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap());
+        assert!(
+            !bl.allows_async(&"127.0.0.1:80".parse().unwrap(), false)
+                .await
+        );
+        assert!(
+            bl.allows_async(&"203.0.113.9:80".parse().unwrap(), false)
+                .await
+        );
     }
 
     /// When the lookup cannot answer, the block list refuses.
-    #[test]
-    fn blocklist_refuses_when_a_lookup_fails() {
-        let bl = BlockList {
+    #[tokio::test]
+    async fn blocklist_refuses_when_a_lookup_fails() {
+        let bl = NetworkPolicy::BlockList(BlockList {
             blocked_ips: HashSet::new(),
             hostnames: vec!["no-such-host.invalid".to_string()],
-        };
-        assert!(bl.blocks(&"203.0.113.9".parse().unwrap()));
+        });
+        assert!(
+            !bl.allows_async(&"203.0.113.9:80".parse().unwrap(), false)
+                .await
+        );
     }
 
     #[test]
@@ -894,100 +1350,130 @@ mod tests {
 
     /// `::ffff:a.b.c.d` on a dual-stack socket reaches a.b.c.d, so every
     /// rule must see through it.
-    #[test]
-    fn ipv4_mapped_ipv6_is_checked_as_ipv4() {
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_is_checked_as_ipv4() {
         let metadata: SocketAddr = "[::ffff:169.254.169.254]:80".parse().unwrap();
         let loopback: SocketAddr = "[::ffff:127.0.0.1]:80".parse().unwrap();
         let blocked: SocketAddr = "[::ffff:10.0.0.5]:80".parse().unwrap();
         let allowed: SocketAddr = "[::ffff:93.184.216.34]:80".parse().unwrap();
 
-        assert!(!NetworkPolicy::AllowAll.allows(&metadata, false));
+        assert!(!NetworkPolicy::AllowAll.allows_async(&metadata, false).await);
 
         let bl = NetworkPolicy::BlockList(BlockList::from_hosts(&["10.0.0.5"]).unwrap());
-        assert!(!bl.allows(&metadata, false));
-        assert!(!bl.allows(&loopback, false));
-        assert!(!bl.allows(&blocked, false));
+        assert!(!bl.allows_async(&metadata, false).await);
+        assert!(!bl.allows_async(&loopback, false).await);
+        assert!(!bl.allows_async(&blocked, false).await);
 
         let al = NetworkPolicy::AllowList(AllowList::from_hosts(&["93.184.216.34"]).unwrap());
-        assert!(!al.allows(&metadata, false));
-        assert!(!al.allows(&loopback, false));
-        assert!(al.allows(&allowed, false));
+        assert!(!al.allows_async(&metadata, false).await);
+        assert!(!al.allows_async(&loopback, false).await);
+        assert!(al.allows_async(&allowed, false).await);
     }
 
-    #[test]
-    fn allowall_permits_loopback() {
+    /// What a destination is compared with is IPv4 too when it is written
+    /// as IPv4-mapped IPv6: a list's entry (the form a dual-stack server
+    /// logs an IPv4 client in), and an address a DNS answer gives.  A block
+    /// list entry `::ffff:a.b.c.d` otherwise blocked nothing, since every
+    /// destination is judged as `a.b.c.d`.
+    #[tokio::test]
+    async fn ipv4_mapped_entries_are_ipv4() {
+        let v4: SocketAddr = "10.0.0.5:80".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:10.0.0.5]:80".parse().unwrap();
+        let next: SocketAddr = "10.0.0.6:80".parse().unwrap();
+
+        let bl = NetworkPolicy::BlockList(BlockList::from_hosts(&["::ffff:10.0.0.5"]).unwrap());
+        assert!(!bl.allows_async(&v4, false).await);
+        assert!(!bl.allows_async(&mapped, true).await);
+        assert!(bl.allows_async(&next, false).await);
+
+        let al = NetworkPolicy::AllowList(AllowList::from_hosts(&["::ffff:10.0.0.5"]).unwrap());
+        assert!(al.allows_async(&v4, false).await);
+        assert!(al.allows_async(&mapped, true).await);
+        assert!(!al.allows_async(&next, false).await);
+
+        // An AAAA answer that gives a listed name a mapped address.
+        let al = NetworkPolicy::AllowList(AllowList::from_hosts(&["localhost"]).unwrap());
+        let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        assert!(!al.allows_async(&v4, false).await);
+        al.learn_from_dns_answer(resolver, &dns_answer("localhost", mapped.ip()));
+        assert!(al.allows_async(&v4, false).await);
+        assert!(!al.allows_async(&next, false).await);
+    }
+
+    #[tokio::test]
+    async fn allowall_permits_loopback() {
         // AllowAll permits loopback — needed for intra-guest server+client
         // in the hostsock model where all guest sockets are host sockets.
         let policy = NetworkPolicy::AllowAll;
         let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        assert!(policy.allows(&addr, false));
+        assert!(policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn allowall_permits_ipv6_loopback() {
+    #[tokio::test]
+    async fn allowall_permits_ipv6_loopback() {
         let policy = NetworkPolicy::AllowAll;
         let addr: SocketAddr = "[::1]:80".parse().unwrap();
-        assert!(policy.allows(&addr, false));
+        assert!(policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn allowlist_blocks_loopback() {
+    #[tokio::test]
+    async fn allowlist_blocks_loopback() {
         let al = AllowList::from_hosts(&["93.184.216.34"]).unwrap();
         let policy = NetworkPolicy::AllowList(al);
         let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        assert!(!policy.allows(&addr, false));
+        assert!(!policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn blocklist_blocks_loopback() {
+    #[tokio::test]
+    async fn blocklist_blocks_loopback() {
         let bl = BlockList::from_hosts(&["1.2.3.4"]).unwrap();
         let policy = NetworkPolicy::BlockList(bl);
         let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        assert!(!policy.allows(&addr, false));
+        assert!(!policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn allowlist_permits_listed_ip() {
+    #[tokio::test]
+    async fn allowlist_permits_listed_ip() {
         let al = AllowList::from_hosts(&["93.184.216.34"]).unwrap();
         let policy = NetworkPolicy::AllowList(al);
         let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
-        assert!(policy.allows(&addr, false));
+        assert!(policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn allowlist_blocks_unlisted_ip() {
+    #[tokio::test]
+    async fn allowlist_blocks_unlisted_ip() {
         let al = AllowList::from_hosts(&["93.184.216.34"]).unwrap();
         let policy = NetworkPolicy::AllowList(al);
         let addr: SocketAddr = "1.2.3.4:80".parse().unwrap();
-        assert!(!policy.allows(&addr, false));
+        assert!(!policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn allowlist_exempts_dns_on_port_53() {
+    #[tokio::test]
+    async fn allowlist_exempts_dns_on_port_53() {
         let al = AllowList::from_hosts(&["93.184.216.34"]).unwrap();
         let policy = NetworkPolicy::AllowList(al);
         // Google DNS on port 53, over UDP, should be exempted.
         let addr: SocketAddr = "8.8.8.8:53".parse().unwrap();
-        assert!(policy.allows(&addr, true));
+        assert!(policy.allows_async(&addr, true).await);
         // But not on other ports.
         let addr: SocketAddr = "8.8.8.8:80".parse().unwrap();
-        assert!(!policy.allows(&addr, true));
+        assert!(!policy.allows_async(&addr, true).await);
     }
 
-    #[test]
-    fn blocklist_blocks_listed_ip() {
+    #[tokio::test]
+    async fn blocklist_blocks_listed_ip() {
         let bl = BlockList::from_hosts(&["1.2.3.4"]).unwrap();
         let policy = NetworkPolicy::BlockList(bl);
         let addr: SocketAddr = "1.2.3.4:80".parse().unwrap();
-        assert!(!policy.allows(&addr, false));
+        assert!(!policy.allows_async(&addr, false).await);
     }
 
-    #[test]
-    fn blocklist_permits_unlisted_ip() {
+    #[tokio::test]
+    async fn blocklist_permits_unlisted_ip() {
         let bl = BlockList::from_hosts(&["1.2.3.4"]).unwrap();
         let policy = NetworkPolicy::BlockList(bl);
         let addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
-        assert!(policy.allows(&addr, false));
+        assert!(policy.allows_async(&addr, false).await);
     }
 
     #[test]
@@ -1001,6 +1487,43 @@ mod tests {
     fn listen_ports_blocks_unlisted_port() {
         let lp = ListenPorts::from_ports([8080]);
         assert!(!lp.allows(9090));
+    }
+
+    #[test]
+    fn listen_ports_all_permits_every_port() {
+        let lp = ListenPorts::all();
+        assert!(lp.allows(1));
+        assert!(lp.allows(8080));
+        assert!(lp.allows(65535));
+    }
+
+    #[tokio::test]
+    async fn allowlist_exempts_the_guest_resolver_on_port_53() {
+        let al = AllowList::from_hosts(&["93.184.216.34"]).unwrap();
+        let resolver: SocketAddr = "10.96.0.10:53".parse().unwrap();
+        let policy = NetworkPolicy::AllowList(al.clone());
+        assert!(!policy.allows_async(&resolver, true).await);
+        al.exempt_resolvers(resolv_conf_nameservers(
+            "nameserver 10.96.0.10\nsearch default.svc.cluster.local\n",
+        ));
+        assert!(policy.allows_async(&resolver, true).await);
+        // Only as a resolver: not on other ports, not over TCP.
+        assert!(
+            !policy
+                .allows_async(&"10.96.0.10:80".parse().unwrap(), true)
+                .await
+        );
+        assert!(!policy.allows_async(&resolver, false).await);
+    }
+
+    #[test]
+    fn listen_ports_range_is_inclusive() {
+        let lp = ListenPorts::from_ports([22]).with_range(8000..=8010);
+        assert!(lp.allows(22));
+        assert!(lp.allows(8000));
+        assert!(lp.allows(8010));
+        assert!(!lp.allows(7999));
+        assert!(!lp.allows(8011));
     }
 
     #[test]
@@ -1031,5 +1554,264 @@ mod tests {
         let extra: IpAddr = "172.16.0.1".parse().unwrap();
         al.learn_ip(extra);
         assert!(!al.is_allowed(&extra));
+    }
+
+    /// A filter that allows `name` on `port`, and the literal `ip` on any
+    /// port; the names it is asked about are kept, to check what it saw.
+    struct NameAndPort {
+        name: String,
+        port: u16,
+        ip: Option<IpAddr>,
+        allowed: Mutex<bool>,
+    }
+
+    impl NetworkFilter for NameAndPort {
+        fn allows_name(&self, name: &str) -> bool {
+            *self.allowed.lock().unwrap() && name == self.name
+        }
+
+        fn allows(&self, d: &Destination<'_>) -> bool {
+            *self.allowed.lock().unwrap()
+                && (Some(d.addr.ip()) == self.ip
+                    || (d.addr.port() == self.port && d.names.contains(&self.name)))
+        }
+    }
+
+    fn name_and_port(name: &str, port: u16, ip: Option<&str>) -> Arc<NameAndPort> {
+        Arc::new(NameAndPort {
+            name: name.into(),
+            port,
+            ip: ip.map(|ip| ip.parse().unwrap()),
+            allowed: Mutex::new(true),
+        })
+    }
+
+    /// Questions are put to the filter by name, as DNS spells it in lower
+    /// case and without the trailing dot; a malformed one is refused.
+    #[test]
+    fn filter_judges_questions_by_name() {
+        let policy = NetworkPolicy::Filter(Filter::new(NameAndPort {
+            name: "api.example.com".into(),
+            port: 443,
+            ip: None,
+            allowed: Mutex::new(true),
+        }));
+        assert!(policy.allows_query(&dns_query(&["api.example.com"])));
+        assert!(policy.allows_query(&dns_query(&["API.Example.COM"])));
+        assert!(!policy.allows_query(&dns_query(&["example.com"])));
+        assert!(!policy.allows_query(&dns_query(&["api.example.com", "evil.example"])));
+        assert!(!policy.allows_query(b"not dns"));
+    }
+
+    /// An address is allowed by the names DNS gave it, on the filter's
+    /// terms, here one port; answers from a stranger and for names the
+    /// filter refuses teach nothing.
+    #[tokio::test]
+    async fn filter_judges_addresses_by_the_names_dns_gave_them() {
+        let policy = NetworkPolicy::Filter(Filter::from_arc(name_and_port(
+            "api.example.com",
+            443,
+            None,
+        )));
+        let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let stranger: SocketAddr = "198.51.100.1:53".parse().unwrap();
+        let told: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let other: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        assert!(!policy.allows_async(&told, false).await);
+        policy.learn_from_dns_answer(stranger, &dns_answer("api.example.com", told.ip()));
+        assert!(!policy.allows_async(&told, false).await);
+        policy.learn_from_dns_answer(resolver, &dns_answer("API.example.com", told.ip()));
+        assert!(policy.allows_async(&told, false).await);
+        // The filter's port, not any port.
+        assert!(
+            !policy
+                .allows_async(&SocketAddr::new(told.ip(), 80), false)
+                .await
+        );
+        // A name the filter refuses is not credited with its addresses.
+        policy.learn_from_dns_answer(resolver, &dns_answer("evil.example", other.ip()));
+        assert!(!policy.allows_async(&other, false).await);
+        // IPv4-mapped IPv6 is the IPv4 address.
+        let mapped: SocketAddr = "[::ffff:203.0.113.9]:443".parse().unwrap();
+        assert!(policy.allows_async(&mapped, false).await);
+    }
+
+    /// What the filter allows is asked again at every connect, so a change
+    /// takes effect at once, without a new policy.
+    #[tokio::test]
+    async fn filter_changes_take_effect_at_the_next_connect() {
+        let filter = name_and_port("api.example.com", 443, Some("192.0.2.7"));
+        let policy = NetworkPolicy::Filter(Filter::from_arc(filter.clone()));
+        let literal: SocketAddr = "192.0.2.7:5432".parse().unwrap();
+        assert!(policy.allows_async(&literal, false).await);
+        *filter.allowed.lock().unwrap() = false;
+        assert!(!policy.allows_async(&literal, false).await);
+        assert!(!policy.allows_query(&dns_query(&["api.example.com"])));
+    }
+
+    /// Loopback and the metadata addresses are refused whatever the filter
+    /// says; the exempt resolvers take questions on UDP only.
+    #[tokio::test]
+    async fn filter_keeps_the_fixed_refusals_and_the_resolver_exemption() {
+        let filter = Filter::new(NameAndPort {
+            name: String::new(),
+            port: 0,
+            ip: None,
+            allowed: Mutex::new(true),
+        });
+        filter.exempt_resolvers(["192.0.2.53".parse().unwrap()]);
+        let policy = NetworkPolicy::Filter(filter);
+        struct All;
+        impl NetworkFilter for All {
+            fn allows_name(&self, _: &str) -> bool {
+                true
+            }
+            fn allows(&self, _: &Destination<'_>) -> bool {
+                true
+            }
+        }
+        let all = NetworkPolicy::Filter(Filter::new(All));
+        for addr in [
+            "127.0.0.1:80",
+            "[::1]:80",
+            "169.254.169.254:80",
+            "[fd00:ec2::254]:80",
+        ] {
+            assert!(
+                !all.allows_async(&addr.parse().unwrap(), false).await,
+                "{addr}"
+            );
+        }
+        for resolver in ["8.8.8.8:53", "192.0.2.53:53"] {
+            let resolver: SocketAddr = resolver.parse().unwrap();
+            assert!(policy.allows_async(&resolver, true).await);
+            assert!(!policy.allows_async(&resolver, false).await);
+        }
+    }
+
+    /// The names recorded for one address are capped.
+    #[test]
+    fn filter_caps_the_names_per_address() {
+        let filter = Filter::new(NameAndPort {
+            name: String::new(),
+            port: 0,
+            ip: None,
+            allowed: Mutex::new(true),
+        });
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        for i in 0..MAX_NAMES_PER_IP + 4 {
+            filter.learn(&format!("host{i}.example"), vec![ip]);
+        }
+        filter.learn("host0.example", vec![ip]);
+        assert_eq!(filter.learned.lock().unwrap()[&ip].len(), MAX_NAMES_PER_IP);
+    }
+
+    /// A filter that panics refuses, and one that formats the policy while
+    /// it answers does not wait on itself.
+    #[tokio::test]
+    async fn filter_panics_refuse_and_formatting_inside_does_not_block() {
+        struct Panics;
+        impl NetworkFilter for Panics {
+            fn allows_name(&self, _: &str) -> bool {
+                panic!("filter bug")
+            }
+            fn allows(&self, _: &Destination<'_>) -> bool {
+                panic!("filter bug")
+            }
+        }
+        let policy = NetworkPolicy::Filter(Filter::new(Panics));
+        assert!(
+            !policy
+                .allows_async(&"203.0.113.9:443".parse().unwrap(), false)
+                .await
+        );
+        assert!(!policy.allows_query(&dns_query(&["example.com"])));
+
+        struct Formats(std::sync::OnceLock<Filter>);
+        impl NetworkFilter for Formats {
+            fn allows_name(&self, _: &str) -> bool {
+                true
+            }
+            fn allows(&self, _: &Destination<'_>) -> bool {
+                format!("{:?}", self.0.get().unwrap()).contains("Filter")
+            }
+        }
+        let formats = Arc::new(Formats(std::sync::OnceLock::new()));
+        let filter = Filter::from_arc(formats.clone());
+        formats.0.set(filter.clone()).unwrap();
+        let policy = NetworkPolicy::Filter(filter);
+        policy.learn_from_dns_answer(
+            "8.8.8.8:53".parse().unwrap(),
+            &dns_answer("example.com", "203.0.113.9".parse().unwrap()),
+        );
+        assert!(
+            policy
+                .allows_async(&"203.0.113.9:443".parse().unwrap(), false)
+                .await
+        );
+    }
+
+    /// The unspecified address reaches the host's loopback when connected
+    /// to, so whatever refuses loopback refuses it too.
+    #[tokio::test]
+    async fn the_unspecified_address_is_refused_with_loopback() {
+        struct All;
+        impl NetworkFilter for All {
+            fn allows_name(&self, _: &str) -> bool {
+                true
+            }
+            fn allows(&self, _: &Destination<'_>) -> bool {
+                true
+            }
+        }
+        let policies = [
+            NetworkPolicy::AllowList(AllowList::from_hosts(&["0.0.0.0", "::"]).unwrap()),
+            NetworkPolicy::BlockList(BlockList::from_hosts(&["1.2.3.4"]).unwrap()),
+            NetworkPolicy::Filter(Filter::new(All)),
+        ];
+        for policy in &policies {
+            for addr in ["0.0.0.0:443", "[::]:443", "[::ffff:0.0.0.0]:443"] {
+                assert!(
+                    !policy.allows_async(&addr.parse().unwrap(), false).await,
+                    "{policy:?} {addr}"
+                );
+            }
+        }
+    }
+
+    /// A question whose name could not be asked of a resolver is refused:
+    /// a label with a dot in it, one with bytes that are not printable
+    /// ASCII, a name longer than DNS carries.
+    #[test]
+    fn names_no_resolver_could_be_asked_are_refused() {
+        let policy = NetworkPolicy::AllowList(AllowList::from_hosts(&["localhost"]).unwrap());
+        let raw = |labels: &[&[u8]]| {
+            let mut m = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in labels {
+                m.push(label.len() as u8);
+                m.extend_from_slice(label);
+            }
+            m.extend_from_slice(&[0, 0, 1, 0, 1]);
+            m
+        };
+        assert!(policy.allows_query(&raw(&[b"localhost"])));
+        // The one label "local.host" is not the name local.host.
+        assert!(dns_question_names(&raw(&[b"local.host"])).is_none());
+        assert!(dns_question_names(&raw(&[b"local\xffhost"])).is_none());
+        assert!(dns_question_names(&raw(&[b"local host"])).is_none());
+        let long = vec![b"a".repeat(63); 4];
+        let labels: Vec<&[u8]> = long.iter().map(Vec::as_slice).collect();
+        assert!(dns_question_names(&raw(&labels)).is_none());
+        let fits = [
+            b"a".repeat(63),
+            b"a".repeat(63),
+            b"a".repeat(63),
+            b"a".repeat(61),
+        ];
+        let labels: Vec<&[u8]> = fits.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            dns_question_names(&raw(&labels)).unwrap()[0].len(),
+            MAX_NAME_LEN
+        );
     }
 }

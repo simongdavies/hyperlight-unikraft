@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -10,17 +11,25 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use hyperlight_unikraft::{
-    AllowList, AppSandbox, BlockList, DEFAULT_SCRATCH_MB, Error, Exec, ListenPorts, Mount,
-    NetworkPolicy, SandboxBuilder, load_snapshot,
+    AllowList, AppSandbox, BlockList, CALL_PAYLOAD_MAX, DEFAULT_SCRATCH_MB, Error, Exec,
+    ListenPorts, Mount, NetworkPolicy, SandboxBuilder, load_snapshot,
 };
+
+mod cli;
 
 /// The CLI's own errors are messages for the terminal; the library's
 /// come through as they are.
 type CliResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Minimal Hyperlight host for Unikraft unikernels.
+/// Milliseconds since `t`, to a tenth: what a timing log needs, without
+/// the six decimals an f64 would print.
+fn elapsed_ms(t: Instant) -> f64 {
+    (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
+}
+
+/// Run Linux programs in Hyperlight micro-VMs, with Unikraft as the guest kernel.
 #[derive(Parser)]
-#[command(name = "hluk")]
+#[command(name = "hluk", version = cli::registry::BUILD_VERSION)]
 struct Cli {
     /// Log level for hluk diagnostics: error, warn, info, debug, trace.
     /// Off by default; pass --log-level info to see timing.
@@ -33,9 +42,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Boot a guest and run a script, inline code, a guest command, or
-    /// its entry point.
-    Run(RunArgs),
+    /// Start a project from a template: write its hluk.toml and starter
+    /// files, and pull the rootfs it runs on.
+    Init(cli::InitArgs),
+
+    /// Boot a guest and run a script, inline code, a guest command, or its
+    /// entry point: a rootfs named with --initrd or --runtime, or the
+    /// project described by the hluk.toml in this directory.
+    Run(cli::RunArgs),
+
+    /// Build the project: run its build command, and build its Dockerfile
+    /// into a rootfs.
+    Build(cli::ProjectArgs),
+
+    /// Fetch, or refresh, the rootfs image the project's hluk.toml names.
+    Pull(cli::ProjectArgs),
+
+    /// List the templates `init` can start from.
+    Templates,
+
+    /// The pulled rootfs images and warm snapshots: list or remove them.
+    Cache(cli::CacheArgs),
 
     /// Snapshot operations: save a post-evolve snapshot to disk,
     /// or restore from a saved snapshot and dispatch.
@@ -127,6 +154,8 @@ enum SnapshotCommand {
 
     /// Restore a guest from a saved snapshot and dispatch commands.
     Run(SnapshotRunArgs),
+    /// Print the current snapshot compatibility key.
+    Key,
 }
 
 #[derive(clap::Args)]
@@ -326,34 +355,24 @@ struct RunArgs {
     /// Enable host networking with no policy (all destinations allowed).
     #[arg(long, conflicts_with_all = ["net_allow", "net_block"])]
     net: bool,
-
-    /// Allow-list: only permit connections to these hosts/IPs.
-    /// Implies --net. Mutually exclusive with --net-block.
-    #[arg(long = "net-allow", value_name = "HOST", conflicts_with = "net_block")]
-    net_allow: Vec<String>,
-
-    /// Block-list: deny connections to these hosts/IPs, allow everything else.
-    /// Implies --net. Mutually exclusive with --net-allow.
-    #[arg(long = "net-block", value_name = "HOST", conflicts_with = "net_allow")]
-    net_block: Vec<String>,
-
-    /// Ports the guest may bind to for inbound connections.
-    /// Without this flag, bind() is rejected (outbound-only).
-    #[arg(long = "port", value_name = "PORT")]
-    ports: Vec<u16>,
-
-    /// Set an environment variable in the guest (repeatable).
-    /// Format: KEY=VALUE (e.g. --env MY_VAR=hello --env DEBUG=1).
-    #[arg(long = "env", value_name = "KEY=VALUE")]
-    envs: Vec<String>,
 }
 
 /// Arguments for `snapshot save`.
 #[derive(clap::Args)]
 struct SaveArgs {
     /// Path to a CPIO initrd to map into the guest.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "runtime")]
     initrd: Option<PathBuf>,
+
+    /// A published runtime image by name (python, node, agent, …) or a
+    /// full image reference, pulled into the cache when missing.
+    #[arg(long, value_name = "NAME|IMAGE", conflicts_with = "kernel")]
+    runtime: Option<String>,
+
+    /// Code the runtime runs once before the snapshot is taken, so what it
+    /// loads is in it (e.g. "import flask, pandas").
+    #[arg(long = "warm-exec", value_name = "CODE")]
+    warm_exec: Option<String>,
 
     /// Entry point binary path inside the initrd VFS.
     /// Auto-detected from the initrd if not specified.
@@ -366,9 +385,11 @@ struct SaveArgs {
     #[arg(long, value_name = "PATH")]
     kernel: Option<PathBuf>,
 
-    /// Scratch memory in MiB (default 256; increase for large rootfs).
-    #[arg(long, default_value_t = DEFAULT_SCRATCH_MB)]
-    scratch_mb: usize,
+    /// Guest memory in MiB, or `max`: what the memory limit hluk runs under
+    /// (a container's) leaves once hluk has its own share. Default: the size
+    /// the rootfs's runtime image is tested with.
+    #[arg(long, value_name = "MIB|max")]
+    scratch_mb: Option<cli::ScratchArg>,
 
     /// Directory to save the snapshot (OCI Image Layout).
     #[arg(short, long)]
@@ -392,8 +413,22 @@ struct SaveArgs {
     net_block: Vec<String>,
 
     /// Ports the guest may bind to for inbound connections.
-    #[arg(long = "port", value_name = "PORT")]
-    ports: Vec<u16>,
+    #[arg(long = "port", value_name = "PORT|LOW-HIGH|all")]
+    ports: Vec<PortSpec>,
+
+    /// Set an environment variable the guest boots with (repeatable), for
+    /// what reads it once, so that the snapshot has what it made of it: a
+    /// runtime's startup options (PYTHONOPTIMIZE, JAVA_TOOL_OPTIONS), a
+    /// program without a runtime driver, the --warm-exec code. A runtime
+    /// driver takes the environment again for each call, from
+    /// `snapshot run --env` once restored. Format: KEY=VALUE.
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    envs: Vec<String>,
+
+    /// A resolver configuration file to install as the guest's
+    /// /etc/resolv.conf before the snapshot is taken.
+    #[arg(long = "resolv-conf", value_name = "FILE")]
+    resolv_conf: Option<PathBuf>,
 }
 
 /// Arguments for `snapshot run`.
@@ -416,6 +451,20 @@ struct SnapshotRunArgs {
     #[arg(long = "guest-exec", value_name = "COMMAND", conflicts_with_all = ["script", "exec"])]
     guest_exec: Option<String>,
 
+    /// Call a function the guest has defined once the workload has run,
+    /// and print its result. See `hluk run --help`.
+    #[arg(long, value_name = "FUNCTION")]
+    call: Option<String>,
+
+    /// The call's input, JSON. See `hluk run --help`.
+    #[arg(long, value_name = "JSON", requires = "call")]
+    input: Option<String>,
+
+    /// Print where the time went, host side, when the run ends (also
+    /// HLUK_PROFILE=1).
+    #[arg(long)]
+    profile: bool,
+
     /// Mount a host directory into the guest filesystem.
     /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
@@ -434,13 +483,19 @@ struct SnapshotRunArgs {
     net_block: Vec<String>,
 
     /// Ports the guest may bind to for inbound connections.
-    #[arg(long = "port", value_name = "PORT")]
-    ports: Vec<u16>,
+    #[arg(long = "port", value_name = "PORT|LOW-HIGH|all")]
+    ports: Vec<PortSpec>,
 
     /// Set an environment variable in the guest (repeatable).
     /// Format: KEY=VALUE (e.g. --env MY_VAR=hello --env DEBUG=1).
     #[arg(long = "env", value_name = "KEY=VALUE")]
     envs: Vec<String>,
+
+    /// A resolver configuration file to install as the guest's
+    /// /etc/resolv.conf, at boot and on a restore (nameservers, search
+    /// domains, options). Without it the rootfs's own file stands.
+    #[arg(long = "resolv-conf", value_name = "FILE")]
+    resolv_conf: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -471,13 +526,20 @@ struct BenchColdArgs {
     /// Script file to execute.
     script: PathBuf,
 
-    /// Scratch memory in MiB.
-    #[arg(long, default_value_t = DEFAULT_SCRATCH_MB)]
-    scratch_mb: usize,
+    /// Guest memory in MiB. Default: the size the rootfs's runtime image is
+    /// tested with; a benchmark wants a fixed size, so a memory limit does
+    /// not cap it.
+    #[arg(long, value_name = "MIB")]
+    scratch_mb: Option<usize>,
 
     /// Number of samples to run.
     #[arg(long, default_value_t = 20)]
     samples: usize,
+
+    /// Mount a host directory into the guest filesystem.
+    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    mounts: Vec<String>,
 }
 
 /// Arguments for snapshot-based bench modes (cold-snap, warm-restore, warm-stateful).
@@ -492,6 +554,11 @@ struct BenchSnapArgs {
     /// Number of iterations / samples.
     #[arg(long, default_value_t = 20)]
     samples: usize,
+
+    /// Mount a host directory into the guest filesystem.
+    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    mounts: Vec<String>,
 }
 
 /// Arguments for `bench parallel`.
@@ -510,6 +577,11 @@ struct BenchParallelArgs {
     /// Iterations per VM.
     #[arg(long, default_value_t = 10)]
     iterations: usize,
+
+    /// Mount a host directory into the guest filesystem.
+    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    mounts: Vec<String>,
 }
 
 // ── Helpers ──────────────────────────────────────────────────────
@@ -556,12 +628,56 @@ fn parse_mount(m: &str) -> Option<Mount> {
         Some((g, "ro")) => (g, true),
         _ => (rest, false),
     };
-    Some(Mount {
-        host_path: PathBuf::from(host),
-        guest_path: guest.to_string(),
-        readonly,
-        limits: Default::default(),
+    Some(if readonly {
+        Mount::ro(host, guest)
+    } else {
+        Mount::rw(host, guest)
     })
+}
+
+/// A `--port` value: one port, an inclusive range `LOW-HIGH`, or `all`,
+/// which lets the guest bind any port -- what a container runtime asks for,
+/// since the container's network namespace already scopes what the guest
+/// exposes, the way `docker run -P` publishes every port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PortSpec {
+    All,
+    One(u16),
+    Range(u16, u16),
+}
+
+impl std::str::FromStr for PortSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("all") {
+            return Ok(PortSpec::All);
+        }
+        let port = |p: &str| {
+            p.trim()
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port {p:?}: expected a port, LOW-HIGH or all"))
+        };
+        if let Some((lo, hi)) = s.split_once('-') {
+            let (lo, hi) = (port(lo)?, port(hi)?);
+            if lo > hi {
+                return Err(format!("empty port range {s:?}"));
+            }
+            return Ok(PortSpec::Range(lo, hi));
+        }
+        port(s).map(PortSpec::One)
+    }
+}
+
+/// Read the `--resolv-conf` file, if given.
+fn read_resolv_conf(path: Option<&PathBuf>) -> CliResult<Option<String>> {
+    match path {
+        Some(p) => std::fs::read_to_string(p)
+            .map(Some)
+            .map_err(|e| format!("cannot read resolv.conf {}: {e}", p.display()).into()),
+        None => Ok(None),
+    }
 }
 
 /// Convert CLI net flags into `(Option<NetworkPolicy>, Option<ListenPorts>)`.
@@ -569,7 +685,7 @@ fn parse_net_policy(
     net: bool,
     net_allow: &[String],
     net_block: &[String],
-    ports: &[u16],
+    ports: &[PortSpec],
 ) -> Result<(Option<NetworkPolicy>, Option<ListenPorts>), String> {
     let policy = if !net_allow.is_empty() {
         Some(NetworkPolicy::AllowList(
@@ -584,54 +700,89 @@ fn parse_net_policy(
     } else {
         None
     };
-    // Listen ports are meaningless without networking: `hostnet` is only
-    // registered when a policy is present, so `--port` on its own would be a
-    // silent no-op (the guest gets no networking at all).  Reject it up front
-    // rather than let the user believe the guest can bind.
-    if !ports.is_empty() && policy.is_none() {
-        return Err(
-            "--port requires networking to be enabled; pass --net (or --net-allow/--net-block) too"
-                .to_string(),
-        );
-    }
-    let listen = if !ports.is_empty() {
-        Some(ListenPorts::from_ports(ports.iter().copied()))
-    } else {
+    // `--port` on its own serves without reaching out: the library gives
+    // listen ports with no policy an allow list that lists nothing.
+    let listen = if ports.is_empty() {
         None
+    } else if ports.contains(&PortSpec::All) {
+        Some(ListenPorts::all())
+    } else {
+        let mut listen = ListenPorts::from_ports(ports.iter().filter_map(|p| match p {
+            PortSpec::One(port) => Some(*port),
+            _ => None,
+        }));
+        for spec in ports {
+            if let PortSpec::Range(lo, hi) = spec {
+                listen = listen.with_range(*lo..=*hi);
+            }
+        }
+        Some(listen)
     };
     Ok((policy, listen))
 }
 
-/// Resolve script/exec args into an Exec value.
-///
-/// Text files are passed as scripts.  Compiled binaries are rejected
-/// with a helpful error — use `--mount` + `--exec` for those.
+/// Resolve script/exec args into an Exec value: a script is read now
+/// ([`script_exec`]), before the guest boots or is restored.
 fn resolve_exec(script: Option<PathBuf>, exec: Option<String>) -> CliResult<Option<Exec>> {
     match (script, exec) {
-        (Some(path), _) => {
-            // Verify the file is valid UTF-8 (i.e. a script, not a binary)
-            if std::fs::read_to_string(&path).is_err() && path.exists() {
-                let dir = path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| ".".into());
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "binary".into());
-                return Err(format!(
-                    "{} is a compiled binary, not a script.\n\
-                     To run compiled binaries, mount a directory containing the binary:\n  \
-                     hluk run --initrd <rootfs.cpio> --mount {dir}:/mnt/bin --exec /mnt/bin/{name}",
-                    path.display(),
-                )
-                .into());
-            }
-            Ok(Some(Exec::File(path)))
-        }
+        (Some(path), _) => Ok(Some(script_exec(&path)?)),
         (_, Some(code)) => Ok(Some(Exec::Code(code))),
         _ => Ok(None),
     }
+}
+
+/// A host script as the guest runs it: its text, read once (a pipe, as
+/// `<(…)` gives, cannot be read again), and refused here, before the guest
+/// boots, when it is too large for a guest function call.
+fn script_exec(path: &Path) -> CliResult<Exec> {
+    let code = read_script(path)?;
+    if code.len() > CALL_PAYLOAD_MAX {
+        return Err(format!(
+            "{}: mount the script's directory (--mount) and run it from the guest, with \
+             --guest-exec or a short script that runs it",
+            Error::CallTooLarge { bytes: code.len() }
+        )
+        .into());
+    }
+    Ok(Exec::Code(code))
+}
+
+/// Read a host script, saying what is wrong with it when it cannot be
+/// read: it does not exist, it is a directory, the OS refused the read, or
+/// it is not UTF-8 text, which is most likely a compiled program, and gets
+/// the hint for running one.
+fn read_script(path: &Path) -> CliResult<String> {
+    let e = match std::fs::read_to_string(path) {
+        Ok(code) => return Ok(code),
+        Err(e) => e,
+    };
+    let shown = path.display();
+    Err(match e.kind() {
+        ErrorKind::NotFound => format!("script {shown} does not exist"),
+        // Windows refuses to open a directory ("Access is denied").
+        kind if kind == ErrorKind::IsADirectory || path.is_dir() => {
+            format!("script {shown} is a directory, not a file")
+        }
+        ErrorKind::InvalidData => {
+            // `Path::parent` of a bare name is "", not `None`.
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "binary".into());
+            format!(
+                "{shown} is a compiled binary, not a script.\n\
+                 To run compiled binaries, mount a directory containing the binary:\n  \
+                 hluk run --initrd <rootfs.cpio> --mount {}:/mnt/bin --exec /mnt/bin/{name}",
+                dir.display(),
+            )
+        }
+        _ => format!("cannot read script {shown}: {e}"),
+    }
+    .into())
 }
 
 // ── Commands ─────────────────────────────────────────────────────
@@ -648,40 +799,113 @@ fn base_builder(kernel: Option<PathBuf>, initrd: Option<PathBuf>) -> CliResult<S
     }
 }
 
-fn cmd_run(args: RunArgs) -> CliResult<()> {
-    let mounts = parse_mounts(&args.mounts)?;
-    let (policy, listen) =
-        parse_net_policy(args.net, &args.net_allow, &args.net_block, &args.ports)?;
+/// Boot `builder` for the CLI, which echoes the guest's output as it is
+/// written and never drains it, so keeps none: a long-running guest would
+/// grow the capture without end.
+fn boot(builder: SandboxBuilder) -> hyperlight_unikraft::Result<AppSandbox> {
+    // Always given: a restored guest would otherwise keep the level of
+    // whoever saved its snapshot.
+    let level = GUEST_LOG_LEVEL
+        .get()
+        .copied()
+        .unwrap_or(tracing::level_filters::LevelFilter::ERROR);
+    builder.guest_log_level(level).output_limit(0).boot()
+}
 
-    // Precedence: a host script or --exec code; else a guest command
-    // (--guest-exec); else, with no workload at all, the rootfs's conventional
-    // entrypoint. The last two are the model a container runtime (urunc) uses.
-    let no_workload = args.script.is_none() && args.exec.is_none() && args.guest_exec.is_none();
-    let exec = resolve_exec(args.script, args.exec)?
-        .unwrap_or_else(|| Exec::Guest(args.guest_exec.unwrap_or_default()));
-    let envs = parse_envs(&args.envs)?;
+/// The guest log level the logging asks for (`--log-level`, or the
+/// `RUST_LOG` that overrides it); unset, errors, which the kernel tail
+/// keeps.
+static GUEST_LOG_LEVEL: std::sync::OnceLock<tracing::level_filters::LevelFilter> =
+    std::sync::OnceLock::new();
 
-    let mut builder = base_builder(args.kernel, args.initrd)?
-        .scratch_mb(args.scratch_mb)
-        .mounts(mounts);
-    if let Some(entry) = args.entry {
-        builder = builder.entry(entry);
-    }
+/// A function to call once the workload has run (`--call`, `--input`).
+struct Call {
+    function: String,
+    input: String,
+}
 
-    if let Some(policy) = policy {
-        builder = builder.network(policy);
+impl Call {
+    fn new(function: Option<String>, input: Option<String>) -> Option<Self> {
+        function.map(|function| Call {
+            function,
+            input: input.unwrap_or_default(),
+        })
     }
-    if let Some(listen) = listen {
-        builder = builder.listen_ports(listen);
-    }
-    for (key, value) in envs {
-        builder = builder.env(key, value);
-    }
+}
+
+/// Run the workload in a booted guest, then the call, printing its
+/// result; with a call and nothing else to run, only the call.  With
+/// nothing to run and no driver to run it, the entry point is a plain
+/// program (`--entry /bin/server`): drive it to its exit the way a
+/// container runtime would, and exit with its status, as running it
+/// directly would.
+async fn drive(
+    sandbox: &mut AppSandbox,
+    no_workload: bool,
+    exec: Exec,
+    call: Option<Call>,
+) -> CliResult<()> {
+    // The workload is what a person runs hluk for: its console is a
+    // terminal where hluk's is.
+    sandbox.console_terminal(true);
     let t = Instant::now();
-    let mut sandbox = builder.boot()?;
-    info!(elapsed_ms = t.elapsed().as_secs_f64() * 1000.0, "boot");
+    if (!no_workload || call.is_some()) && !sandbox.has_driver() {
+        return Err(
+            "the guest has no runtime driver to run the workload: a script, \
+                    --exec, --guest-exec and --call need one in the rootfs (usr/local/bin/hl_*); \
+                    a plain program runs as the entry point with --entry"
+                .into(),
+        );
+    }
+    let plain_entry = no_workload && call.is_none() && !sandbox.has_driver();
+    let result = drive_inner(sandbox, no_workload, exec, call, t).await;
+    // An entry point that wrote nothing at all (one that could not start,
+    // say) has only the kernel's messages to say what happened.
+    let output = sandbox.take_output();
+    if plain_entry && output.text.is_empty() && !output.truncated() {
+        kernel_tail::print();
+    }
+    if sandbox.profile().enabled() {
+        eprint!("{}", sandbox.profile().report());
+    }
+    // The entry program's status, after the report: exiting in
+    // `drive_inner` would lose it.
+    match result? {
+        0 => Ok(()),
+        status => std::process::exit(status),
+    }
+}
 
-    drive(&mut sandbox, no_workload, exec)
+/// The entry program's exit status when it is driven to its exit, else 0.
+async fn drive_inner(
+    sandbox: &mut AppSandbox,
+    no_workload: bool,
+    exec: Exec,
+    call: Option<Call>,
+    t: Instant,
+) -> CliResult<i32> {
+    if let Some(call) = call {
+        if !no_workload {
+            run_workload(sandbox, exec).await?;
+            info!(elapsed_ms = elapsed_ms(t), "exec");
+        }
+        let t = Instant::now();
+        let result = kernel_tail::workload(sandbox.call(&call.function, &call.input).await)?;
+        info!(elapsed_ms = elapsed_ms(t), "call");
+        if !result.is_empty() {
+            println!("{result}");
+        }
+        return Ok(0);
+    }
+    if no_workload && !sandbox.has_driver() {
+        info!("no driver in the guest; driving its entry point to exit");
+        let status = sandbox.join().await?;
+        info!(elapsed_ms = elapsed_ms(t), status, "exec");
+        return Ok(status);
+    }
+    run_workload(sandbox, exec).await?;
+    info!(elapsed_ms = elapsed_ms(t), "exec");
+    Ok(0)
 }
 
 fn cmd_workerd(args: WorkerdArgs) -> CliResult<()> {
@@ -2155,36 +2379,43 @@ fn cmd_workerd_host(args: WorkerdHostArgs) -> CliResult<()> {
     Ok(())
 }
 
-/// Run the workload in a booted guest.  With nothing to run and no driver
-/// to run it, the entry point is a plain program (`--entry /bin/server`):
-/// drive it to its exit the way a container runtime would, and exit with
-/// its status, as running it directly would.
-fn drive(sandbox: &mut AppSandbox, no_workload: bool, exec: Exec) -> CliResult<()> {
-    let t = Instant::now();
-    if no_workload && !sandbox.has_driver() {
-        info!("no driver in the guest; driving its entry point to exit");
-        let status = sandbox.join()?;
-        info!(
-            elapsed_ms = t.elapsed().as_secs_f64() * 1000.0,
-            status, "exec"
-        );
-        if status != 0 {
-            std::process::exit(status);
-        }
-        return Ok(());
-    }
-    sandbox.run(exec)?;
-    info!(elapsed_ms = t.elapsed().as_secs_f64() * 1000.0, "exec");
-    Ok(())
+/// Run the workload.  A script too large for a call was refused when it
+/// was read ([`script_exec`]).
+async fn run_workload(sandbox: &mut AppSandbox, exec: Exec) -> CliResult<()> {
+    Ok(kernel_tail::workload(sandbox.run(exec).await)?)
 }
 
-fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
+async fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
     let mounts = parse_mounts(&args.mounts)?;
     let (policy, listen) =
         parse_net_policy(args.net, &args.net_allow, &args.net_block, &args.ports)?;
-    let mut builder = base_builder(args.kernel, args.initrd)?
-        .scratch_mb(args.scratch_mb)
-        .mounts(mounts);
+    let envs = parse_envs(&args.envs)?;
+    // The guest's memory, as `hluk run` sizes it: the size the runtime
+    // image is tested with, by name for --runtime, by the rootfs's marker
+    // or driver otherwise, or what the memory limit leaves for `max`.
+    let runtime_initrd = match &args.runtime {
+        Some(runtime) => {
+            cli::check_runtime_name(runtime)?;
+            let (path, _) =
+                cli::rootfs::ensure_initrd(&cli::registry::runtime_image(runtime), false)?;
+            Some(path)
+        }
+        None => None,
+    };
+    let initrd = runtime_initrd.as_deref().or(args.initrd.as_deref());
+    let limit = hyperlight_unikraft::cgroup_memory_limit_mb();
+    let sizing = cli::guest_memory(
+        args.scratch_mb.map(cli::Asked::Flag),
+        || initrd.map(|initrd| cli::tested_scratch_mb(args.runtime.as_deref(), initrd)),
+        limit,
+    )?;
+    cli::container_hint(&sizing);
+    cli::save_memory_note(&sizing);
+    let builder = match runtime_initrd {
+        Some(path) => SandboxBuilder::from_initrd(path),
+        None => base_builder(args.kernel, args.initrd)?,
+    };
+    let mut builder = builder.mounts(mounts).scratch_mb(sizing.mb);
     if let Some(entry) = args.entry {
         builder = builder.entry(entry);
     }
@@ -2194,11 +2425,24 @@ fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
     if let Some(listen) = listen {
         builder = builder.listen_ports(listen);
     }
-    let mut sandbox = builder.boot()?;
+    for (key, value) in envs {
+        builder = builder.env(key, value);
+    }
+    if let Some(rc) = read_resolv_conf(args.resolv_conf.as_ref())? {
+        builder = builder.resolv_conf(rc);
+    }
+    let mut sandbox = boot(builder)?;
+    // What the snapshot should have loaded, run before it is taken.
+    if let Some(code) = &args.warm_exec {
+        if !sandbox.has_driver() {
+            return Err("--warm-exec needs a runtime driver in the rootfs".into());
+        }
+        kernel_tail::workload(sandbox.run(code.as_str()).await)?;
+    }
 
     let t = Instant::now();
     sandbox.snapshot_to(&args.output)?;
-    let save_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let save_ms = elapsed_ms(t);
     info!(
         path = %args.output.display(),
         elapsed_ms = save_ms,
@@ -2214,22 +2458,38 @@ fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
     Ok(())
 }
 
-fn cmd_snapshot_run(args: SnapshotRunArgs) -> CliResult<()> {
+async fn cmd_snapshot_run(args: SnapshotRunArgs) -> CliResult<()> {
+    // Precedence: host script / --exec code; else --guest-exec; else the
+    // rootfs's conventional entrypoint.  A script is read before the
+    // snapshot is loaded.
+    let no_workload = args.script.is_none() && args.exec.is_none() && args.guest_exec.is_none();
+    let exec = resolve_exec(args.script, args.exec)?
+        .unwrap_or_else(|| Exec::Guest(args.guest_exec.unwrap_or_default()));
     let mounts = parse_mounts(&args.mounts)?;
     let (policy, listen) =
         parse_net_policy(args.net, &args.net_allow, &args.net_block, &args.ports)?;
 
     let t = Instant::now();
-    let builder = SandboxBuilder::from_snapshot_dir(&args.snapshot)?;
+    let snapshot = load_snapshot(&args.snapshot)?;
     info!(
         path = %args.snapshot.display(),
-        elapsed_ms = t.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms = elapsed_ms(t),
         "snapshot loaded",
     );
+    // The guest is the size the snapshot was taken with: say when the
+    // memory limit cannot hold it.
+    if let Some(mb) = hyperlight_unikraft::snapshot_scratch_mb(&snapshot) {
+        let limit = hyperlight_unikraft::cgroup_memory_limit_mb();
+        cli::container_hint(&cli::GuestMemory::given(mb, limit));
+    }
+    let builder = SandboxBuilder::from_snapshot(snapshot);
 
     let envs = parse_envs(&args.envs)?;
 
     let mut builder = builder.mounts(mounts);
+    if args.profile {
+        builder = builder.profile(true);
+    }
     if let Some(policy) = policy {
         builder = builder.network(policy);
     }
@@ -2239,29 +2499,24 @@ fn cmd_snapshot_run(args: SnapshotRunArgs) -> CliResult<()> {
     for (key, value) in envs {
         builder = builder.env(key, value);
     }
+    if let Some(rc) = read_resolv_conf(args.resolv_conf.as_ref())? {
+        builder = builder.resolv_conf(rc);
+    }
 
     let t = Instant::now();
-    let mut sandbox = builder.boot()?;
-    info!(
-        elapsed_ms = t.elapsed().as_secs_f64() * 1000.0,
-        "restored from snapshot",
-    );
+    let mut sandbox = boot(builder)?;
+    info!(elapsed_ms = elapsed_ms(t), "restored from snapshot");
 
-    // Precedence: host script / --exec code; else --guest-exec; else the
-    // rootfs's conventional entrypoint.
-    let no_workload = args.script.is_none() && args.exec.is_none() && args.guest_exec.is_none();
-    let exec = resolve_exec(args.script, args.exec)?
-        .unwrap_or_else(|| Exec::Guest(args.guest_exec.unwrap_or_default()));
-    drive(&mut sandbox, no_workload, exec)
+    drive(
+        &mut sandbox,
+        no_workload,
+        exec,
+        Call::new(args.call, args.input),
+    )
+    .await
 }
 
 // ── Bench helpers ────────────────────────────────────────────────
-
-/// Read a script file and return its source for dispatch.
-fn read_script(path: &std::path::Path) -> CliResult<String> {
-    Ok(std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?)
-}
 
 /// Percentile from a **sorted** slice (linear interpolation).
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -2356,21 +2611,25 @@ fn print_rss(label: &str) {
 // ── Bench commands ───────────────────────────────────────────────
 
 /// Cold start: fresh boot + dispatch, N independent samples.
-fn bench_cold(args: BenchColdArgs) -> CliResult<()> {
+async fn bench_cold(args: BenchColdArgs) -> CliResult<()> {
     let source = read_script(&args.script)?;
+    let mounts = parse_mounts(&args.mounts)?;
     let mut boots = Vec::with_capacity(args.samples);
     let mut execs = Vec::with_capacity(args.samples);
     let mut totals = Vec::with_capacity(args.samples);
 
     for i in 0..args.samples {
         let t0 = Instant::now();
-        let mut sandbox = SandboxBuilder::from_initrd(args.initrd.clone())
-            .scratch_mb(args.scratch_mb)
-            .boot()?;
+        let mut builder =
+            SandboxBuilder::from_initrd(args.initrd.clone()).mounts(mounts.iter().cloned());
+        if let Some(mb) = args.scratch_mb {
+            builder = builder.scratch_mb(mb);
+        }
+        let mut sandbox = boot(builder)?;
         let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        sandbox.run(source.as_str())?;
+        sandbox.run(source.as_str()).await?;
         let exec_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2390,8 +2649,9 @@ fn bench_cold(args: BenchColdArgs) -> CliResult<()> {
 }
 
 /// Cold snapshot: load from disk + restore + dispatch, N independent samples.
-fn bench_cold_snap(args: BenchSnapArgs) -> CliResult<()> {
+async fn bench_cold_snap(args: BenchSnapArgs) -> CliResult<()> {
     let source = read_script(&args.script)?;
+    let mounts = parse_mounts(&args.mounts)?;
     let mut loads = Vec::with_capacity(args.samples);
     let mut restores = Vec::with_capacity(args.samples);
     let mut execs = Vec::with_capacity(args.samples);
@@ -2403,11 +2663,11 @@ fn bench_cold_snap(args: BenchSnapArgs) -> CliResult<()> {
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let mut sandbox = builder.boot()?;
+        let mut sandbox = boot(builder.mounts(mounts.iter().cloned()))?;
         let restore_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();
-        sandbox.run(source.as_str())?;
+        sandbox.run(source.as_str()).await?;
         let exec_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2431,12 +2691,13 @@ fn bench_cold_snap(args: BenchSnapArgs) -> CliResult<()> {
 }
 
 /// Warm with restore: load snapshot once, then loop dispatch + restore.
-fn bench_warm_restore(args: BenchSnapArgs) -> CliResult<()> {
+async fn bench_warm_restore(args: BenchSnapArgs) -> CliResult<()> {
     let source = read_script(&args.script)?;
+    let mounts = parse_mounts(&args.mounts)?;
 
     let t0 = Instant::now();
     let snap = load_snapshot(&args.snapshot)?;
-    let mut sandbox = SandboxBuilder::from_snapshot(snap.clone()).boot()?;
+    let mut sandbox = boot(SandboxBuilder::from_snapshot(snap.clone()).mounts(mounts))?;
     let setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("BENCH warm-restore setup_ms={setup_ms:.3}");
 
@@ -2445,7 +2706,7 @@ fn bench_warm_restore(args: BenchSnapArgs) -> CliResult<()> {
 
     for i in 0..args.samples {
         let t1 = Instant::now();
-        sandbox.run(source.as_str())?;
+        sandbox.run(source.as_str()).await?;
         let exec_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();
@@ -2465,12 +2726,13 @@ fn bench_warm_restore(args: BenchSnapArgs) -> CliResult<()> {
 }
 
 /// Warm stateful: load snapshot once, then loop dispatch without restore.
-fn bench_warm_stateful(args: BenchSnapArgs) -> CliResult<()> {
+async fn bench_warm_stateful(args: BenchSnapArgs) -> CliResult<()> {
     let source = read_script(&args.script)?;
+    let mounts = parse_mounts(&args.mounts)?;
 
     let t0 = Instant::now();
     let snap = load_snapshot(&args.snapshot)?;
-    let mut sandbox = SandboxBuilder::from_snapshot(snap).boot()?;
+    let mut sandbox = boot(SandboxBuilder::from_snapshot(snap).mounts(mounts))?;
     let setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("BENCH warm-stateful setup_ms={setup_ms:.3}");
 
@@ -2478,7 +2740,7 @@ fn bench_warm_stateful(args: BenchSnapArgs) -> CliResult<()> {
 
     for i in 0..args.samples {
         let t1 = Instant::now();
-        sandbox.run(source.as_str())?;
+        sandbox.run(source.as_str()).await?;
         let exec_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         println!("BENCH warm-stateful sample={i} exec_ms={exec_ms:.3}");
@@ -2494,6 +2756,7 @@ fn bench_warm_stateful(args: BenchSnapArgs) -> CliResult<()> {
 /// Parallel VMs: spawn N threads, each restoring from the same snapshot.
 fn bench_parallel(args: BenchParallelArgs) -> CliResult<()> {
     let source = Arc::new(read_script(&args.script)?);
+    let mounts = parse_mounts(&args.mounts)?;
     let snap = load_snapshot(&args.snapshot)?;
 
     // Barrier so all VMs start at the same time.
@@ -2506,19 +2769,25 @@ fn bench_parallel(args: BenchParallelArgs) -> CliResult<()> {
             let source = source.clone();
             let barrier = barrier.clone();
             let iterations = args.iterations;
+            let mounts = mounts.clone();
 
             std::thread::spawn(move || -> Result<Vec<f64>, String> {
                 barrier.wait();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
                 let vm_start = Instant::now();
 
-                let mut sandbox = SandboxBuilder::from_snapshot(snap.clone())
-                    .boot()
+                let mut sandbox = boot(SandboxBuilder::from_snapshot(snap.clone()).mounts(mounts))
                     .map_err(|e| e.to_string())?;
                 let mut execs = Vec::with_capacity(iterations);
 
                 for iter in 0..iterations {
                     let t = Instant::now();
-                    sandbox.run(source.as_str()).map_err(|e| e.to_string())?;
+                    runtime
+                        .block_on(sandbox.run(source.as_str()))
+                        .map_err(|e| e.to_string())?;
                     let exec_ms = t.elapsed().as_secs_f64() * 1000.0;
 
                     let t = Instant::now();
@@ -2575,7 +2844,15 @@ fn bench_parallel(args: BenchParallelArgs) -> CliResult<()> {
 // ── Main ─────────────────────────────────────────────────────────
 
 fn main() {
-    let Err(e) = cli_main() else { return };
+    let result = (|| -> CliResult<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(cli_main())
+    })();
+    let Err(e) = result else { return };
+    // Workload failures have already cleared their kernel diagnostics.
+    kernel_tail::print();
     // A script that failed has said why in the guest's output, and its
     // status is the command's, as when running it directly; a guest that
     // exited under a call is reported, with its status likewise.
@@ -2587,19 +2864,171 @@ fn main() {
         }
         _ => {
             eprintln!("error: {e}");
+            #[cfg(target_os = "macos")]
+            if e.to_string().contains("HVF error: 0xfae94007") {
+                // HV_DENIED: the binary lacks the hypervisor entitlement.
+                // The command signs this binary, wherever it came from, via a
+                // private temporary file.
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string().replace('\'', "'\\''"))
+                    .unwrap_or_else(|_| "hluk".into());
+                eprintln!(
+                    "hint: sign hluk with the hypervisor entitlement:\n  \
+                     p=$(mktemp) && printf '<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+                     <key>com.apple.security.hypervisor</key><true/></dict></plist>' > \"$p\" \
+                     && codesign -f -s - --entitlements \"$p\" '{exe}'"
+                );
+            }
             std::process::exit(1);
         }
     }
 }
 
-fn cli_main() -> CliResult<()> {
+/// The guest kernel's latest messages, kept when no `--log-level` shows
+/// them as they come, for a hluk failure they may explain: they are
+/// Hyperlight's guest log, which it logs through `tracing` as target
+/// `hyperlight_guest`, apart from the guest's output.
+pub(crate) mod kernel_tail {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    const TARGET: &str = "hyperlight_guest";
+    /// Bytes of the latest lines kept; older ones are dropped.
+    const KEEP: usize = 16 * 1024;
+
+    struct Tail {
+        lines: VecDeque<String>,
+        bytes: usize,
+        /// Older lines dropped to keep `bytes` within `KEEP`.
+        dropped: usize,
+    }
+
+    impl Tail {
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.bytes = 0;
+            self.dropped = 0;
+        }
+    }
+
+    static TAIL: Mutex<Tail> = Mutex::new(Tail {
+        lines: VecDeque::new(),
+        bytes: 0,
+        dropped: 0,
+    });
+
+    struct Keep;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Keep {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>, _: Context<'_, S>) -> bool {
+            metadata.target() == TARGET
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            let line = match fields.module.as_deref() {
+                Some(module) if !module.is_empty() => {
+                    format!("kernel: [{module}] {}", fields.message)
+                }
+                _ => format!("kernel: {}", fields.message),
+            };
+            let mut tail = TAIL.lock().unwrap();
+            tail.bytes += line.len();
+            tail.lines.push_back(line);
+            while tail.bytes > KEEP {
+                let Some(old) = tail.lines.pop_front() else {
+                    break;
+                };
+                tail.bytes -= old.len();
+                tail.dropped += 1;
+            }
+        }
+    }
+
+    /// A guest log event's message, and the library that printed it
+    /// (Hyperlight's `guest_module` field).
+    #[derive(Default)]
+    struct Fields {
+        message: String,
+        module: Option<String>,
+    }
+
+    impl tracing::field::Visit for Fields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "guest_module" {
+                self.module = Some(value.to_string());
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    /// Without the `log` bridge `init()` would add, which would turn on
+    /// every dependency's `log` records for this layer to drop.
+    pub fn install() {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Keep));
+    }
+
+    /// Print the lines kept on stderr, and forget them.
+    pub fn print() {
+        let mut tail = TAIL.lock().unwrap();
+        if tail.dropped > 0 {
+            eprintln!(
+                "hluk: the kernel's last {} lines ({} before them left out):",
+                tail.lines.len(),
+                tail.dropped
+            );
+        }
+        for line in &tail.lines {
+            eprintln!("{line}");
+        }
+        tail.clear();
+    }
+
+    /// `result`, of the user's own code (a workload, a call, warm-up
+    /// code), forgetting the lines kept when it failed by its own doing: a
+    /// status of its own, an exit, or a call refused before it ran.  That
+    /// is no hluk failure, and a shell's "not found" says enough.
+    pub fn workload<T>(result: hyperlight_unikraft::Result<T>) -> hyperlight_unikraft::Result<T> {
+        use hyperlight_unikraft::Error;
+        if let Err(
+            Error::CallFailed { .. } | Error::GuestExited { .. } | Error::CallTooLarge { .. },
+        ) = &result
+        {
+            TAIL.lock().unwrap().clear();
+        }
+        result
+    }
+}
+
+async fn cli_main() -> CliResult<()> {
     let cli = Cli::parse();
 
+    // Not for the benchmarks, whose guests run side by side: one buffer
+    // would mix their lines.
+    if cli.log_level.is_none() && !matches!(cli.command, Command::Bench(_)) {
+        kernel_tail::install();
+    }
     if let Some(level) = cli.log_level {
-        // RUST_LOG overrides --log-level when set; otherwise scope to
-        // our crate only so library noise doesn't leak through.
-        let filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(format!("hyperlight_unikraft={level}")));
+        // RUST_LOG overrides --log-level when set; otherwise scope to the
+        // library and this binary, so dependency noise doesn't leak through.
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new(format!(
+                "hyperlight_unikraft={level},hluk={level},hyperlight_guest={level}"
+            ))
+        });
+        // And the guest kernel sends its messages to the most verbose
+        // level the filter shows.
+        let guest = filter
+            .max_level_hint()
+            .unwrap_or_else(|| tracing::level_filters::LevelFilter::from_level(level));
+        let _ = GUEST_LOG_LEVEL.set(guest);
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(false)
@@ -2621,20 +3050,29 @@ fn cli_main() -> CliResult<()> {
     });
 
     match cli.command {
-        Command::Run(args) => cmd_run(args),
+        Command::Init(args) => cli::init(args),
+        Command::Run(args) => cli::run(args).await,
+        Command::Build(args) => cli::build(args),
+        Command::Pull(args) => cli::pull(args),
+        Command::Templates => cli::templates(),
+        Command::Cache(args) => cli::cache(args),
         Command::Workerd(args) => cmd_workerd(args),
         Command::WorkerdHost(args) => cmd_workerd_host(args),
         Command::WorkerdPrewarmSnapshot(args) => cmd_workerd_prewarm_snapshot(args),
         Command::WorkerdIdentity(args) => cmd_workerd_identity(args),
         Command::Snapshot(cmd) => match cmd {
-            SnapshotCommand::Save(args) => cmd_snapshot_save(args),
-            SnapshotCommand::Run(args) => cmd_snapshot_run(args),
+            SnapshotCommand::Save(args) => cmd_snapshot_save(args).await,
+            SnapshotCommand::Run(args) => cmd_snapshot_run(args).await,
+            SnapshotCommand::Key => {
+                println!("{}", hyperlight_unikraft::SNAPSHOT_KEY);
+                Ok(())
+            }
         },
         Command::Bench(cmd) => match cmd {
-            BenchCommand::Cold(args) => bench_cold(args),
-            BenchCommand::ColdSnap(args) => bench_cold_snap(args),
-            BenchCommand::WarmRestore(args) => bench_warm_restore(args),
-            BenchCommand::WarmStateful(args) => bench_warm_stateful(args),
+            BenchCommand::Cold(args) => bench_cold(args).await,
+            BenchCommand::ColdSnap(args) => bench_cold_snap(args).await,
+            BenchCommand::WarmRestore(args) => bench_warm_restore(args).await,
+            BenchCommand::WarmStateful(args) => bench_warm_stateful(args).await,
             BenchCommand::Parallel(args) => bench_parallel(args),
         },
     }
@@ -2769,7 +3207,7 @@ mod tests {
 
     #[test]
     fn net_policy_port_with_net_sets_listen() {
-        let (policy, listen) = parse_net_policy(true, &[], &[], &[8080]).unwrap();
+        let (policy, listen) = parse_net_policy(true, &[], &[], &[PortSpec::One(8080)]).unwrap();
         assert!(matches!(policy, Some(NetworkPolicy::AllowAll)));
         assert!(listen.is_some());
     }
@@ -2777,16 +3215,148 @@ mod tests {
     #[test]
     fn net_policy_port_with_allow_list_sets_listen() {
         let (policy, listen) =
-            parse_net_policy(false, &["example.com".into()], &[], &[8080]).unwrap();
+            parse_net_policy(false, &["example.com".into()], &[], &[PortSpec::One(8080)]).unwrap();
         assert!(matches!(policy, Some(NetworkPolicy::AllowList(_))));
         assert!(listen.is_some());
     }
 
     #[test]
-    fn net_policy_port_without_net_is_rejected() {
-        // --port alone would be a silent no-op (hostnet is only registered
-        // when a policy is present), so it must be an error, not accepted.
-        let err = parse_net_policy(false, &[], &[], &[8080]).unwrap_err();
-        assert!(err.contains("--port requires networking"), "got: {err}");
+    fn port_spec_parses_port_range_and_all() {
+        assert_eq!("8080".parse::<PortSpec>().unwrap(), PortSpec::One(8080));
+        assert_eq!(
+            "8000-8010".parse::<PortSpec>().unwrap(),
+            PortSpec::Range(8000, 8010)
+        );
+        assert_eq!("all".parse::<PortSpec>().unwrap(), PortSpec::All);
+        assert_eq!("ALL".parse::<PortSpec>().unwrap(), PortSpec::All);
+        assert!("8010-8000".parse::<PortSpec>().is_err());
+        assert!("http".parse::<PortSpec>().is_err());
+        assert!("70000".parse::<PortSpec>().is_err());
+    }
+
+    #[test]
+    fn net_policy_port_all_and_ranges() {
+        let (_, listen) = parse_net_policy(true, &[], &[], &[PortSpec::All]).unwrap();
+        assert!(listen.unwrap().allows(12345));
+        let (_, listen) = parse_net_policy(
+            true,
+            &[],
+            &[],
+            &[PortSpec::One(22), PortSpec::Range(8000, 8010)],
+        )
+        .unwrap();
+        let listen = listen.unwrap();
+        assert!(listen.allows(22));
+        assert!(listen.allows(8005));
+        assert!(!listen.allows(9000));
+    }
+
+    #[test]
+    fn net_policy_port_without_net_grants_no_outbound() {
+        // --port alone names no policy: the library then lets the guest
+        // serve on the port and reach nothing (see GuestConfig::new).
+        let (policy, listen) = parse_net_policy(false, &[], &[], &[PortSpec::One(8080)]).unwrap();
+        assert!(policy.is_none());
+        assert!(listen.unwrap().allows(8080));
+    }
+
+    /// The script `script_exec` gets for `path`, or its error's text.
+    fn script(path: &Path) -> Result<String, String> {
+        match script_exec(path) {
+            Ok(Exec::Code(code)) => Ok(code),
+            Ok(other) => panic!("a script ran as {other:?}"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_script_runs_as_the_text_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.py");
+        std::fs::write(&path, "print('hi')\n").unwrap();
+        assert_eq!(script(&path).unwrap(), "print('hi')\n");
+    }
+
+    #[test]
+    fn a_missing_script_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nope.py");
+        let err = script(&path).unwrap_err();
+        assert_eq!(err, format!("script {} does not exist", path.display()));
+    }
+
+    #[test]
+    fn a_directory_is_not_a_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = script(dir.path()).unwrap_err();
+        assert_eq!(
+            err,
+            format!("script {} is a directory, not a file", dir.path().display())
+        );
+    }
+
+    #[test]
+    fn a_script_that_is_not_text_gets_the_hint_for_a_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app");
+        std::fs::write(&path, b"\x7fELF\x02\x01\x01\x00\xff\xfe").unwrap();
+        let err = script(&path).unwrap_err();
+        assert!(err.contains("is a compiled binary"), "got: {err}");
+        assert!(
+            err.contains(&format!(
+                "--mount {}:/mnt/bin --exec /mnt/bin/app",
+                dir.path().display()
+            )),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_hluk_may_not_read_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.py");
+        std::fs::write(&path, "print('hi')\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same.
+        if std::fs::read(&path).is_ok() {
+            return;
+        }
+        let err = script(&path).unwrap_err();
+        assert!(
+            err.starts_with(&format!("cannot read script {}: ", path.display())),
+            "got: {err}"
+        );
+        assert!(err.contains("ermission denied"), "got: {err}");
+        assert!(!err.contains("compiled binary"), "got: {err}");
+    }
+
+    /// A pipe, as `<(…)` gives, is read once, and its text is what runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_from_a_pipe_runs() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"print('piped')\n").unwrap();
+        drop(writer);
+        let path = PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()));
+        assert_eq!(script(&path).unwrap(), "print('piped')\n");
+    }
+
+    #[test]
+    fn a_script_too_large_for_a_call_is_refused_before_the_guest_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.py");
+        std::fs::write(&path, "#".repeat(CALL_PAYLOAD_MAX + 1)).unwrap();
+        let err = script(&path).unwrap_err();
+        assert!(
+            err.contains(&format!("a call of {} bytes", CALL_PAYLOAD_MAX + 1)),
+            "got: {err}"
+        );
+        assert!(err.contains("--mount"), "got: {err}");
+        std::fs::write(&path, "#".repeat(CALL_PAYLOAD_MAX)).unwrap();
+        assert!(script(&path).is_ok());
     }
 }

@@ -34,7 +34,8 @@ hluk run --initrd rootfs.cpio \
     script.py
 ```
 
-From the Rust API (parameter order: host path, guest path):
+From the Rust API, inside a Tokio runtime with time and I/O enabled
+(parameter order: host path, guest path):
 
 ```rust
 use hyperlight_unikraft::{Mount, SandboxBuilder};
@@ -44,7 +45,7 @@ let mut guest = SandboxBuilder::from_initrd("rootfs.cpio")
     .mount(Mount::rw("/tmp/share", "/mnt/host"))
     .mount(Mount::ro("/data", "/mnt/data"))
     .boot()?;
-guest.run("open('/mnt/host/out.txt', 'w').write('hello')")?;
+guest.run("open('/mnt/host/out.txt', 'w').write('hello')").await?;
 ```
 
 Windows drive-letter paths are supported: `C:\data:/mnt/data:ro`.
@@ -67,9 +68,11 @@ open("/mnt/host/foo.txt")
 
 Each mount corresponds to a `cap_std::fs::Dir` on the host side.  The guest kernel injects a mount index into every host call so the host routes operations to the correct directory.
 
-Reads and writes are transferred in chunks: the host's preferred size (`GetHostFsChunkSize`, 32 KiB), or less if one host call cannot carry that much — the guest reads the limit out of the PEB I/O stack sizes the host chose.
+Reads and writes are transferred in chunks: the host's preferred size (`GetHostFsChunkSize`, 64 KiB), or less if one host call cannot carry that much — the guest reads the limit out of the virtqueue pool sizes the host chose.
 
-Two limits of the protocol as it stands.  A directory listing is one host call, so a directory whose names do not fit in it (about 3,000 entries) does not list: `readdir` fails with `EOVERFLOW` and the guest goes on (TODO: page `fs_list`).  `stat` carries the size and whether the entry is a file or a directory, nothing more: mode reads as `755` (`555` on a read-only file), timestamps as the epoch, and a symlink as the file it points at (TODO: carry the real mode, the times and an `lstat`).
+Paths travel to the host as UTF-8 strings: a name that is not UTF-8 fails with `EILSEQ`, and a host file whose name is not UTF-8 lists with U+FFFD in its place (and cannot be opened by that name). The path below the mount's root is at most 1,023 bytes; a longer one fails with `ENAMETOOLONG`.
+
+Limits of the protocol as it stands.  A directory listing is one host call, so a directory whose names do not fit in it (about 3,000 entries) does not list: `readdir` fails with `EOVERFLOW` and the guest goes on (TODO: page `fs_list`).  `stat` carries the size, the kind, the host's mode bits (on Windows `755`, or `555` for a read-only file) and the access, modification and status change times; a symlink reads as the file it points at (TODO: an `lstat`).
 
 ### Supported operations
 
@@ -86,21 +89,94 @@ Two limits of the protocol as it stands.  A directory listing is one host call, 
 | symlink   | `fs_symlink`    |                                  |
 | readlink  | `fs_readlink`   |                                  |
 | hard link | `fs_link`       | within the same mount            |
-| chmod     | `fs_chmod`      |                                  |
+| chmod     | `fs_chmod`      | never setuid/setgid; on Windows, the read-only flag |
+| utime     | `fs_set_times`  | not before 1970; on Windows, not a read-only file |
 
 ### Read-only mounts
 
 Passing `:ro` sets `MNT_RDONLY` on the VFS mount.  The kernel rejects writes at the VFS layer (returns `EROFS`) before they reach hostfs. The host side also enforces read-only as defense-in-depth.
 
+### Backends
+
+A mount need not be a host directory.  `Mount::backend(backend, guest_path, readonly)` serves it with the embedder's `FsBackend`, which is handed each of the operations above as a method call (`stat`, `read`, `write`, `create_dir`, `remove`, `truncate`, `list`, `rename`, and `symlink`, `hard_link`, `chmod` and `set_times`, which by default refuse links and ignore modes and times) and decides it: an embedder that accounts for every byte the guest writes, keeps files somewhere other than a directory, or refuses some names, does it there, while the guest's programs, C extensions and child processes included, use the files as on any mount.
+
+```rust
+use std::io;
+use hyperlight_unikraft::{DirEntry, FileStat, FsBackend, FsFuture};
+
+struct Quota { /* ... */ }
+
+impl FsBackend for Quota {
+    fn write<'a>(
+        &'a self, path: &'a str, offset: Option<u64>, data: &'a [u8],
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            // Async storage calls can be awaited here.
+            // ...past the quota: the guest's write fails with EDQUOT.
+            Err(io::ErrorKind::QuotaExceeded.into())
+        })
+    }
+    // stat, read, create_dir, remove, truncate, list and rename too.
+}
+```
+
+Every argument is the guest's, and untrusted.  A guest program's paths come through the kernel's VFS, clean: relative to the mount, `/`-separated, the empty path its root, at most 1023 bytes.  But native code in the guest can make the host calls itself, with any string (absolute, `..`, empty components, tens of KiB), and a write's offset can be any `u64`, so confining paths to the backend's own files and bounding offsets is the backend's job.
+
+Methods return `FsFuture<'a, T>` (a boxed `Send` future returning `io::Result<T>`),
+so `Arc<dyn FsBackend>` remains supported without an async-trait dependency.
+Futures may borrow the backend, paths and transfer buffers for the operation's
+lifetime. A custom future is polled once as the guest makes the call, and its result returned in that same call when it is ready: a backend that never waits never makes the guest halt. One that is not ready is awaited by the sandbox's async driver, outside VM entry, while the calling guest thread waits and the others run. Futures must not perform blocking I/O or hold synchronous mutex
+guards across an await. Only the local-directory adapter uses Tokio's blocking
+pool. To migrate a synchronous implementation, change its return type and wrap
+nonblocking work in `Box::pin(async move { ... })`; use an appropriate blocking
+adapter for genuinely blocking work.
+
+A host directory's mount (`Mount::rw`, `Mount::ro`) is served inline, and the guest makes every call for one without parking: the host tells it which mounts answer at once (the `immediate` option of their `vfs.fstab` entries, and of `GetMounts` after a restore). A guest program that mounts hostfs itself (`mount(2)`) passes `immediate` as the mount data to get the same; without it the mount is treated as a backend's, which costs a first poll per call and nothing else.
+
+A call answered at once is still a scheduling point. The guest's scheduler is cooperative, so the calling thread yields to the others once, as its system call returns and with no lock held. A thread that only reads or writes files therefore cannot keep the rest of the guest from running.
+
+A guest thread parked on a backend that is really waiting keeps its file's lock. When its process exits or execs, the exiting thread first interrupts its siblings' waits (`EINTR`) and waits for them to leave the kernel, so no thread is ended with a lock held. One case remains: a thread of *another* process parked on the same file while a process's last thread closes it. That is only reachable with a backend that waits on a file shared between processes.
+
+Boot, restore control and non-parkable kernel paths still require immediate
+results. Local directory mounts have an inline path for these calls. Custom
+backend futures are polled once; if pending, they are dropped, a host warning is
+logged and the guest receives `EAGAIN`. Such paths must use immediately ready
+operations (for example cached metadata), not async storage access. `boot()`
+remains synchronous; the host never hides a `block_on` or creates an executor.
+
+An error reaches the guest as the errno of its `io::ErrorKind` (`QuotaExceeded` is `EDQUOT`, `FileTooLarge` `EFBIG`, `PermissionDenied` `EACCES`), or as a raw OS error of the host's OS (one of 0 or less is `EIO`). A panic constructing or polling a backend future is caught and is `EIO` too. The protocol is the one hostfs speaks to a directory, so its limits apply:
+
+- No handles: each read or write names its path and offset, at most 64 KiB at a time.
+- A directory is read by listing it once per entry and taking the next entry by its position, so `list` must return the same order while the directory is unchanged, and reading a large directory costs as many listings as it has entries.  A name that is empty, `.`, `..`, over 255 bytes, or has a `/` or NUL is left out.
+- `stat` gives the size, the type and permission bits, and the times (`FileStat::times`, else the epoch): a file or a directory (`FileStat::file`, `FileStat::dir`), the only nodes the kernel makes on a hostfs mount.  So there are no symbolic links on a backend mount for now, whatever `symlink` does.
+
+On a read-only mount the backend is asked only to read. Only the calling guest
+thread parks; other threads can issue concurrent operations. Cancelling a wait
+drops its future, so custom backends should release owned resources on drop.
+Already performed effects cannot be undone, and local-directory OS work already
+running may finish after cancellation. Restoring interrupts pending waits without
+replaying their futures; guest libraries may retry `EINTR` themselves. The
+snapshot rules below hold for backend mounts as for any. A backend mount's
+`host_path` is empty.
+
 ### Snapshots
 
-When restoring from a snapshot, pass the same `--mount` flags (or `Mount` values) that were used when the snapshot was created.  The guest kernel's mount table is captured in the snapshot; the mounts re-register the host-side functions that serve those mount points.
+Mounts belong to the run: give them to `hluk run` or `hluk snapshot run` (or to the `SandboxBuilder` that boots or restores), and save a snapshot without any.  On its `resume` entry the kernel fetches the host's mount list (with `GetResumeState`, which also brings the clock and resolver; `GetMounts` answers the same on its own), the same `vfs.fstab` entries a boot carries, and makes its mount table match: it mounts what the list adds, unmounts what the list lacks, and remounts an entry whose index or read-only flag changed.  Every hostfs node names its mount by index, so the host directory behind a guest path can differ between save and restore.
+
+```sh
+hluk snapshot save --initrd rootfs.cpio --output .snapshots/python
+hluk snapshot run .snapshots/python --mount /tmp/share:/mnt/host script.py
+```
+
+A mount kept busy across the snapshot, by a file left open on it, stays mounted until a restore finds it free; meanwhile its operations fail with `ESTALE`, since the host serves other mounts under its index now.
+
+A mount table holds at most 32 mounts and 3.5 KiB of entries, the kernel's bounds; a boot or restore with more is refused with `Error::MountTable`.
 
 ### Security
 
 All host filesystem access is sandboxed by [`cap-std`](https://docs.rs/cap-std) (capability-based filesystem access):
 
-- **Path traversal (`../`)**: blocked.  On Linux 5.6+, `openat2` with `RESOLVE_BENEATH` is kernel-enforced.  On Windows, cap-std uses component-by-component resolution that rejects escapes.
+- **Path traversal (`../`)**: blocked.  On Linux 5.6+, `openat2` with `RESOLVE_BENEATH` is kernel-enforced.  On Windows and macOS, cap-std uses component-by-component resolution that rejects escapes.
 - **Symlink escapes**: blocked.  `RESOLVE_NO_MAGICLINKS` prevents `/proc/self/fd/N`-style escapes on Linux.  Absolute symlink targets are rejected on all platforms.
 - **No ambient filesystem access**: the guest can only reach files inside the mounted host directory.
 - **chmod**: the guest can change permissions on files in the host mount (same as virtio-fs / 9pfs).  Use `:ro` mounts to prevent this.
