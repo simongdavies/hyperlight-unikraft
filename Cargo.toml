@@ -75,7 +75,7 @@ getrandom = "0.4"
 # The host page size, which the initrd's mapping is rounded to and the
 # guest is told; already in the tree through hyperlight-host.
 page_size = "0.6"
-rustix = { version = "1", features = ["net", "event", "fs"] }
+rustix = { version = "1", features = ["net", "event", "fs", "process"] }
 # Nothing here unpacks archives onto disk, so no xattr support.  0.4.46
 # is the release the PAX size and id handling was checked against.
 tar = { version = "0.4.46", default-features = false, optional = true }
