@@ -425,6 +425,8 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 just build-workerd-kernel
 bash examples/workerd-executor/build-rootfs.sh \
     "$executor_path"
+step "Building the Workerd test guest fixture"
+just guests
 
 step "Building the Hyperlight demo"
 cargo +"$RUST_VERSION" build --release --locked --example workerd-demo

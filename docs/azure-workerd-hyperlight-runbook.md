@@ -422,6 +422,49 @@ the existing disposable behavior described above changes:
   [`examples/workerd-host/README.md`](../examples/workerd-host/README.md)
   for the full configuration schema and orchestrator contract.
 
+## Validate the three execution modes
+
+Use this checklist on `workerd-on-hyperlight` after
+`tools/setup-workerd-demo.sh` completes.
+
+### 1) Confirm the pinned revisions and packaged runtime artifacts
+
+```bash
+grep -E '^(HYPERLIGHT_COMMIT|WORKERD_COMMIT)=' tools/setup-workerd-demo.sh
+ls -lh build-elfloader/workerd-executor/executor build-elfloader/workerd-executor/rootfs.img
+sha256sum build-elfloader/workerd-executor/executor build-elfloader/workerd-executor/rootfs.img
+```
+
+This confirms the run uses the script's pinned Hyperlight/Workerd revisions
+and that both packaged runtime artifacts are present from the same build.
+
+### 2) Validate each mode end-to-end with the presenter
+
+| Mode | Demo command | What must be true |
+|---|---|---|
+| Disposable | `tools/hyperlight-demo --demo benchmark-on-demand` | One VM per request, and the run reports clean request completion and cleanup |
+| Prewarmed disposable | `tools/hyperlight-demo --demo benchmark-prewarmed` | Still one VM per request, but with a ready pool and replacement activity evidence |
+| Resident | `tools/hyperlight-demo --demo resident` | The same VM serves multiple sequential requests until configured retirement |
+
+### 3) Validate mode behavior with tests used by CI
+
+```bash
+just guests
+cargo +1.99.0 test --test workerd_bundles real_workerd_bundles_and_snapshot_identity -- --nocapture
+cargo +1.99.0 test --test workerd_bundles -- --nocapture
+cargo +1.99.0 test --test workerd_resident -- --nocapture
+cargo +1.99.0 test --test workerd_resident_pool -- --nocapture
+cargo +1.99.0 test --test workerd_app_registry -- --nocapture
+cargo +1.99.0 test --test workerd_host_contract -- --nocapture
+```
+
+`just guests` builds the `build-elfloader/workerd-executor-fixture` artifacts
+required by the resident/host integration tests.
+
+These runs provide explicit, scriptable evidence for disposable,
+prewarmed-disposable, and resident behavior, plus host routing/contract
+coverage for resident deployments.
+
 ## Resident-host throughput, routing, and drain under real load
 
 `benchmark-resident`, `benchmark-multi-app`, and `benchmark-orchestrator-contract`
