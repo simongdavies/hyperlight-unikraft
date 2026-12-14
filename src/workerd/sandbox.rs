@@ -128,7 +128,7 @@ fn drive_control_call<T: serde::de::DeserializeOwned>(
         cancellation,
         |app, deadline| {
             app.resume()?;
-            drive_call(app, function, encoded, deadline)
+            drive_call(app, function, encoded, deadline, Some(responses))
         },
     );
     match result {
@@ -269,6 +269,20 @@ impl Responses {
             return self.submit(&json[..json_end]);
         }
         Ok(())
+    }
+
+    fn output_console(&self, chunk: &str) -> Result<()> {
+        if let Some(json) = chunk
+            .strip_suffix('\n')
+            .filter(|json| !json.ends_with('\r'))
+        {
+            let mut normalized = String::with_capacity(chunk.len() + 1);
+            normalized.push_str(json);
+            normalized.push_str("\r\n");
+            self.output(&normalized)
+        } else {
+            self.output(chunk)
+        }
     }
 
     fn finish_raw(&self) -> Result<String> {
@@ -894,6 +908,12 @@ impl WorkerVersionSandbox {
             )
         }
         .map_err(|error| Self::initialization_failure("binding", error, &profile))?;
+        tracing::debug!(
+            init_protocol_version = bundle.protocol_version,
+            init_json_bytes = init_json.len(),
+            init_json = %init_json,
+            "prepared init payload"
+        );
         let binding = SnapshotBinding::from_artifacts_with_policy(
             &bundle,
             &rootfs,
@@ -970,8 +990,18 @@ impl WorkerVersionSandbox {
             });
         }
         let started = Instant::now();
-        timed_call(&mut app, "init", init_json, timeout)
-            .map_err(|error| Self::initialization_failure("init", error, &profile))?;
+        timed_call(&mut app, "init", init_json, timeout).map_err(|error| {
+            let output = app.drain_output();
+            if output.trim().is_empty() {
+                Self::initialization_failure("init", error, &profile)
+            } else {
+                Self::initialization_failure(
+                    "init",
+                    format!("{error}; guest output: {output}"),
+                    &profile,
+                )
+            }
+        })?;
         bundle_reader.close();
         profile.init_ms = Self::elapsed_ms(started);
         let started = Instant::now();
@@ -1602,7 +1632,13 @@ impl RestoredWorkerVersionSandbox {
                 ingress.cancellation(),
                 |app, deadline| {
                     app.resume()?;
-                    drive_call(app, "ingress_stream", encoded, deadline)
+                    drive_call(
+                        app,
+                        "ingress_stream",
+                        encoded,
+                        deadline,
+                        Some(&self.responses),
+                    )
                 },
             );
             match call {
@@ -1788,7 +1824,7 @@ impl RestoredWorkerVersionSandbox {
                 cancellation.clone(),
                 |app, deadline| {
                     app.resume()?;
-                    drive_call(app, function, encoded, deadline)
+                    drive_call(app, function, encoded, deadline, Some(&self.responses))
                 },
             );
             profile.guest_execution_ms = WorkerVersionSandbox::elapsed_ms(execution);
@@ -1869,7 +1905,7 @@ impl RestoredWorkerVersionSandbox {
                 cancellation.clone(),
                 |app, deadline| {
                     app.resume()?;
-                    drive_call(app, "invoke", encoded, deadline)
+                    drive_call(app, "invoke", encoded, deadline, Some(&self.responses))
                 },
             );
             profile.guest_execution_ms = WorkerVersionSandbox::elapsed_ms(execution);
@@ -1953,7 +1989,7 @@ impl RestoredWorkerVersionSandbox {
             Some((fetch_session.clone(), timer_session.clone())),
             |app, deadline| {
                 app.resume()?;
-                drive_call(app, function, encoded, deadline)
+                drive_call(app, function, encoded, deadline, Some(&responses))
             },
         );
         match result {
@@ -2060,6 +2096,7 @@ impl RestoredWorkerVersionSandbox {
             app.app_mut(),
             encoded,
             deadline,
+            &responses,
             fetch_session.clone(),
             timer_session.clone(),
             cancellation.clone(),
@@ -2145,6 +2182,7 @@ impl RestoredWorkerVersionSandbox {
             &mut self.app,
             encoded,
             deadline,
+            &self.responses,
             self.fetch_session.clone(),
             self.timer_session.clone(),
             cancellation.clone(),
@@ -2270,6 +2308,7 @@ fn timed_request(
     app: &mut AppSandbox,
     encoded: String,
     deadline: Instant,
+    responses: &Responses,
     fetch_session: super::fetch::FetchSession,
     timer_session: super::timer::TimerSession,
     cancellation: InvocationCancellation,
@@ -2281,7 +2320,7 @@ fn timed_request(
         cancellation,
         |app, deadline| {
             app.resume()?;
-            drive_call(app, "fetch", encoded, deadline)
+            drive_call(app, "fetch", encoded, deadline, Some(responses))
         },
     )
 }
@@ -2291,34 +2330,65 @@ fn timed_call(app: &mut AppSandbox, name: &str, argument: String, timeout: Durat
         .checked_add(timeout)
         .ok_or_else(|| Error::State("timeout too large".into()))?;
     with_watchdog(app, deadline, None, |app, deadline| {
-        drive_call(app, name, argument, deadline)
+        drive_call(app, name, argument, deadline, None)
     })
 }
 
-fn drive_call(app: &mut AppSandbox, name: &str, argument: String, deadline: Instant) -> Result<()> {
+fn drive_call(
+    app: &mut AppSandbox,
+    name: &str,
+    argument: String,
+    deadline: Instant,
+    responses: Option<&Responses>,
+) -> Result<()> {
     if !app.has_driver() {
         return Err(Error::State("snapshot has no executor driver".into()));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut yielded = app.config.enter(&mut app.sandbox, name, argument)?;
-    loop {
-        match yielded {
-            Yield::CallDone => return Ok(()),
-            Yield::CallFailed { status } => return Err(crate::Error::CallFailed { status }.into()),
-            Yield::Exited { status } => return Err(crate::Error::GuestExited { status }.into()),
-            Yield::Blocked { .. } => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(Error::Timeout);
+    runtime.block_on(async {
+        let mut yielded = app.config.enter(&mut app.sandbox, name, (argument,))?;
+        loop {
+            match yielded {
+                Yield::CallDone => {
+                    let output = app.take_output();
+                    if output.omitted != 0 {
+                        return Err(Error::State(format!(
+                            "guest response output omitted {} bytes",
+                            output.omitted
+                        )));
+                    }
+                    if let Some(responses) = responses
+                        && !output.text.is_empty()
+                    {
+                        responses.output_console(&output.text)?;
+                    }
+                    return Ok(());
                 }
-                yielded = runtime
-                    .block_on(tokio::time::timeout(remaining, app.step()))
-                    .map_err(|_| Error::Timeout)??;
+                Yield::CallFailed { status } => {
+                    let output = app.take_output();
+                    if output.omitted != 0 || !output.text.trim().is_empty() {
+                        return Err(Error::State(format!(
+                            "guest call {name} failed with status {status}; omitted={} output={}",
+                            output.omitted, output.text
+                        )));
+                    }
+                    return Err(crate::Error::CallFailed { status }.into());
+                }
+                Yield::Exited { status } => return Err(crate::Error::GuestExited { status }.into()),
+                Yield::Blocked { .. } => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(Error::Timeout);
+                    }
+                    yielded = tokio::time::timeout(remaining, app.step())
+                        .await
+                        .map_err(|_| Error::Timeout)??;
+                }
             }
         }
-    }
+    })
 }
 
 fn with_watchdog(
@@ -2449,7 +2519,6 @@ mod tests {
             format!("{} \r\n", response("r")),
             format!("{}\r\nextra", response("r")),
             format!("{}\r\n{}\r\n", response("r"), response("r")),
-            format!("{}\n", response("r")),
             format!("{}\r\r\n", response("r")),
             "a".repeat(super::super::MAX_ENVELOPE_BYTES + 3),
         ] {
@@ -2472,6 +2541,10 @@ mod tests {
         c.output(&format!("{}\r", response("next"))).unwrap();
         c.output("\n").unwrap();
         assert_eq!(c.finish().unwrap().request_id, "next");
+        c.begin("console").unwrap();
+        c.output_console(&format!("{}\n", response("console")))
+            .unwrap();
+        assert_eq!(c.finish().unwrap().request_id, "console");
     }
 
     #[test]

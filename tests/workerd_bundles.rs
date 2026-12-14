@@ -15,6 +15,19 @@ use std::time::Duration;
 
 const WORKERD_SCRATCH_MIB: usize = 344;
 
+fn maybe_enable_logs() {
+    if std::env::var_os("WORKERD_REAL_LOG").is_some() {
+        static LOGGER: std::sync::Once = std::sync::Once::new();
+        LOGGER.call_once(|| {
+            tracing_subscriber::fmt()
+                .with_env_filter("hyperlight_unikraft=debug")
+                .with_writer(std::io::stderr)
+                .try_init()
+                .expect("workerd_bundles logger initializes once");
+        });
+    }
+}
+
 fn artifact(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("build-elfloader/workerd-executor")
@@ -63,6 +76,7 @@ fn execute(bundle: WorkerBundle, request: RequestEnvelope) -> (WorkerVersionSand
 
 #[test]
 fn real_workerd_bundles_and_snapshot_identity() {
+    maybe_enable_logs();
     #[cfg(windows)]
     hyperlight_unikraft::configure_surrogates(2);
     assert!(

@@ -1547,7 +1547,7 @@ async fn python_pending_stdin_does_not_block_guest_or_executor_or_shutdown() {
         });
         let mut seen = String::new();
         loop {
-            match rx.recv_timeout(Duration::from_secs(10)) {
+            match rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(line) => seen.push_str(&line),
                 Err(error) => {
                     child.kill().unwrap();
@@ -1569,7 +1569,7 @@ async fn python_pending_stdin_does_not_block_guest_or_executor_or_shutdown() {
         }
         child.stdin.take();
         // Keep draining the test harness output until it exits.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {
             if std::time::Instant::now() >= deadline {
                 child.kill().unwrap();

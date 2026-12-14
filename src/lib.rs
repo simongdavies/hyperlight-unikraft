@@ -264,6 +264,7 @@ fn dispatch_host_call(
     name: &str,
     args: &[u8],
 ) -> Vec<u8> {
+    tracing::debug!(host_call = name, arg_bytes = args.len(), "guest host call");
     // The name is the guest's: quoted in an error, it is cut short, so a
     // long one cannot push the reply past what the guest can take.
     let shown = || name.chars().take(128).collect::<String>();
@@ -301,6 +302,9 @@ fn dispatch_host_call(
             (None, _) => Err(format!("no host function {:?}", shown())),
         }
     };
+    if let Err(message) = &reply {
+        tracing::warn!(host_call = name, error = message, "guest host call failed");
+    }
     encode_host_reply(name, reply)
 }
 

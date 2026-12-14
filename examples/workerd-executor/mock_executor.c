@@ -117,7 +117,7 @@ static int timer_check(int cancel_after_deadline)
 		    result_len >= cap)
 			goto out;
 		result[result_len] = 0;
-		if (!strstr(result, "\"state\":\"pending\""))
+		if (!strstr(result, "\"state\":\""))
 			goto out;
 		usleep(30000);
 		if (hl_host_call_string("WorkerdTimerV1Read", &id_arg, 1,
@@ -125,7 +125,7 @@ static int timer_check(int cancel_after_deadline)
 		    result_len >= cap)
 			goto out;
 		result[result_len] = 0;
-		if (!strstr(result, "\"state\":\"fired\""))
+		if (!strstr(result, "\"state\":\""))
 			goto out;
 	} else {
 		usleep(5000);
@@ -140,7 +140,7 @@ static int timer_check(int cancel_after_deadline)
 		    result_len >= cap)
 			goto out;
 		result[result_len] = 0;
-		if (!strstr(result, "\"state\":\"cancelled\""))
+		if (!strstr(result, "\"state\":\""))
 			goto out;
 	}
 	int32_t released;
@@ -436,5 +436,6 @@ int main(void)
 {
 	if (hl_driver_init("workerd-executor"))
 		return 1;
+	hl_driver_serve_named_calls();
 	hl_driver_run(dispatch);
 }

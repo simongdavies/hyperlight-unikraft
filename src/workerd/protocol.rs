@@ -1017,6 +1017,7 @@ mod tests {
         function_call::{FunctionCall, FunctionCallType},
         function_types::{ParameterValue, ReturnType},
     };
+    use hyperlight_common::transport::ExternalValues;
 
     fn request() -> RequestEnvelope {
         RequestEnvelope {
@@ -1185,8 +1186,9 @@ mod tests {
                 kind,
                 ret,
             );
-            let mut builder = flatbuffers::FlatBufferBuilder::new();
-            let bytes = call.encode(&mut builder);
+            let mut buffer = Vec::new();
+            let mut external = ExternalValues::new();
+            let bytes = call.encode(&mut buffer, &mut external).unwrap();
             assert!(bytes.len() <= crate::HOST_CALL_MAX, "{}", bytes.len());
         }
     }
@@ -1321,8 +1323,9 @@ mod tests {
             FunctionCallType::Guest,
             ReturnType::Void,
         );
-        let mut builder = flatbuffers::FlatBufferBuilder::new();
-        let encoded = call.encode(&mut builder);
+        let mut buffer = Vec::new();
+        let mut external = ExternalValues::new();
+        let encoded = call.encode(&mut buffer, &mut external).unwrap();
         assert!(encoded.len() <= crate::HOST_CALL_MAX, "{}", encoded.len());
 
         maximum.modules[0].source = "\\".repeat(MAX_MODULE_SOURCE_BYTES);

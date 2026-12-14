@@ -790,7 +790,7 @@ fn valid_close(code: u16) -> bool {
 
 fn reserve_bytes(budget: &AtomicU64, bytes: u64, maximum: u64) -> bool {
     budget
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|total| *total <= maximum)
         })
         .is_ok()
@@ -1357,7 +1357,11 @@ mod tests {
                 let mut byte = [0];
                 match std::io::Read::read(&mut tls, &mut byte) {
                     Ok(0) => (),
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => (),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ) => {}
                     other => panic!("expired source transmitted application bytes: {other:?}"),
                 }
             } else {

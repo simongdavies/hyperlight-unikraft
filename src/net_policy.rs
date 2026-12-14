@@ -131,19 +131,6 @@ impl NetworkPolicy {
         serde_json::json!({"kind": kind, "ips": ips, "hostnames": hostnames})
     }
 
-    /// Whether the guest may reach `addr`, on a UDP socket or not.
-    pub(crate) fn allows(&self, addr: &SocketAddr, udp: bool) -> bool {
-        self.allows_with(
-            addr,
-            udp,
-            AddressClassOptIns {
-                loopback: matches!(self, NetworkPolicy::AllowAll),
-                private: true,
-                metadata: false,
-            },
-        )
-    }
-
     pub(crate) fn allows_with(
         &self,
         addr: &SocketAddr,

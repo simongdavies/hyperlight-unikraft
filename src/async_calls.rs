@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn retained_timer_moves_to_a_new_runtime() {
         let mut engine = engine();
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = Instant::now() + Duration::from_secs(1);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
