@@ -69,6 +69,10 @@ upstream_pid=""
 extra_pids=()
 verbose=false
 capability_proof_ran=false
+vm_mode="${WORKERD_VM_MODE:-disposable}"
+vm_mode_explicit=false
+[[ -z "${WORKERD_VM_MODE:-}" ]] || vm_mode_explicit=true
+active_vm_mode="$vm_mode"
 benchmark_requests="${HYPERLIGHT_BENCHMARK_REQUESTS:-$((physical_cores * 100))}"
 benchmark_concurrency="${HYPERLIGHT_BENCHMARK_CONCURRENCY:-$physical_cores}"
 benchmark_vms="${HYPERLIGHT_BENCHMARK_VMS:-$physical_cores}"
@@ -177,11 +181,6 @@ demos=(
     node
     core-wasm
     component
-    wasi-p2
-    wasi-p3
-    tcp-tls
-    udp
-    websocket
     web-apis
     fetch
     resident
@@ -199,8 +198,8 @@ usage() {
 Run the guided Workerd-on-Hyperlight feature demos.
 
 Usage:
-  tools/hyperlight-demo [--output-dir DIR] [--verbose] [--all]
-  tools/hyperlight-demo [--output-dir DIR] [--verbose] --demo NAME
+  tools/hyperlight-demo [--vm-mode MODE] [--output-dir DIR] [--verbose] [--all]
+  tools/hyperlight-demo [--vm-mode MODE] [--output-dir DIR] [--verbose] --demo NAME
   tools/hyperlight-demo --list
   tools/hyperlight-demo --preview
   tools/hyperlight-demo --describe NAME
@@ -213,6 +212,9 @@ ordinary demo output are written below demo-output/ by default.
 Options:
   --all             Run every demo without presenter pauses
   --demo NAME       Run one named demo
+  --vm-mode MODE    VM mode: disposable, prewarmed, or resident
+                    (default: WORKERD_VM_MODE or disposable). --vm-mode
+                    takes precedence over WORKERD_VM_MODE
   --list            Show the formatted feature menu
   --preview         Render the complete presenter narration without running
   --describe NAME   Render one demo's narration without running
@@ -288,6 +290,73 @@ Options:
 EOF
 }
 
+validate_vm_mode() {
+    case "$1" in
+        disposable|prewarmed|resident) ;;
+        *) return 1 ;;
+    esac
+}
+
+demo_vm_mode() {
+    local demo="$1"
+    local alias_mode
+    if alias_mode="$(demo_alias_vm_mode "$demo")"; then
+        printf '%s\n' "$alias_mode"
+        return
+    fi
+    if "$vm_mode_explicit"; then
+        printf '%s\n' "$vm_mode"
+        return
+    fi
+    echo disposable
+}
+
+demo_alias_vm_mode() {
+    case "$1" in
+        benchmark-on-demand) echo disposable ;;
+        benchmark-prewarmed) echo prewarmed ;;
+        resident|benchmark-resident) echo resident ;;
+        *) return 1 ;;
+    esac
+}
+
+vm_mode_description() {
+    case "$1" in
+        disposable)
+            echo "disposable: one VM or isolate per invocation; concurrency scales by adding active pools, with no warm inventory and no guest state reuse."
+            ;;
+        prewarmed)
+            echo "prewarmed: one ready VM or isolate is assigned per invocation and retired afterward; scale-out adds pool capacity and warm replacement inventory."
+            ;;
+        resident)
+            echo "resident: a bounded capacity of VM or isolate owners is retained between invocations until error or policy retirement; scale-out adds resident capacity."
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+vm_pool_json() {
+    local active="$1" queue="$2" mode_vm="$3"
+    case "$active_vm_mode" in
+        disposable)
+            jq -n --argjson c "$active" --argjson q "$queue" \
+                '{kind:"disposable",max_concurrent_sandboxes:$c,queue_capacity:$q}'
+            ;;
+        prewarmed)
+            jq -n --argjson c "$active" --argjson q "$queue" --argjson w "$mode_vm" \
+                '{kind:"prewarmed",max_concurrent_sandboxes:$c,queue_capacity:$q,
+                  prewarmed_sandboxes:$w,max_concurrent_restores:1,warm_floor:1,
+                  ready_low_watermark:1,ready_high_watermark:$w,max_replenish_batch:1}'
+            ;;
+        resident)
+            jq -n --argjson c "$active" --argjson q "$queue" \
+                '{kind:"resident",capacity:$c,queue_capacity:$q,
+                  max_requests_per_vm:null,max_lifetime_secs:null}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 title() {
     case "$1" in
         isolation) echo "Disposable isolation and timeout recovery" ;;
@@ -322,16 +391,16 @@ title() {
 
 description() {
     case "$1" in
-        isolation) echo "Force a timeout, then prove the next request succeeds in a fresh VM." ;;
+        isolation) echo "Force a timeout, then prove a later invocation succeeds under the selected VM mode." ;;
         policy) echo "The host knows which Worker is running and applies that Worker's permissions and usage limits. The Worker cannot change those rules itself." ;;
-        ingress) echo "A host can pass a scheduled event or message batch into a temporary VM and receive completion, acknowledge, or retry decisions. No scheduler or external queue service is connected." ;;
-        kv) echo "Store a key and value outside the temporary VM, then read it after the VM is replaced." ;;
-        cache) echo "Cache a response outside the temporary VM, then read it after the VM is replaced." ;;
-        sql) echo "Commit a group of SQL changes together and keep them after the VM is replaced." ;;
-        durable-objects) echo "Keep each Durable Object's data separate and available after VM replacement." ;;
+        ingress) echo "A host passes scheduled and queue invocations through the selected VM mode and receives completion, acknowledge, or retry decisions. No scheduler or external queue service is connected." ;;
+        kv) echo "Store a key and value outside the selected VM mode, then read it from a later invocation." ;;
+        cache) echo "Cache a response outside the selected VM mode, then read it from a later invocation." ;;
+        sql) echo "Commit a group of SQL changes together and verify them from a later invocation." ;;
+        durable-objects) echo "Keep each Durable Object's data separate and available to a later invocation." ;;
         storage) echo "Use packaged files and named mounts while denied paths stay denied." ;;
         node) echo "Load included Node-style modules and allowed files; attempts to start processes, threads, or native add-ons remain unavailable." ;;
-        core-wasm) echo "Compile and invoke packaged core Wasm inside disposable Workers." ;;
+        core-wasm) echo "Compile and invoke packaged core Wasm inside the selected VM mode." ;;
         component) echo "Build and run the WebAssembly Component example in Workerd on Hyperlight." ;;
         wasi-p2) echo "Exercise portable HTTP, streams, clock, and random-number support." ;;
         wasi-p3) echo "Exercise ordering, backpressure, deadlines, cancellation, and cleanup." ;;
@@ -356,14 +425,14 @@ action() {
     case "$1" in
         isolation) echo "Send a normal request, force a timeout, then send a recovery request." ;;
         policy) echo "Run permission, usage-limit, denial, activity-log, and reset checks." ;;
-        ingress) echo "Pass a scheduled event and a named message batch into a temporary VM." ;;
-        kv) echo "Write and read a deterministic KV entry before and after VM reset." ;;
-        cache) echo "Populate a deterministic cache entry, replace the VM, and read it again." ;;
-        sql) echo "Execute a transactional SQL batch, replace the VM, and verify committed rows." ;;
-        durable-objects) echo "Write two objects' data, replace the VM, and verify the data stays separate." ;;
+        ingress) echo "Pass a scheduled event and a named message batch through the selected VM mode." ;;
+        kv) echo "Write and read a deterministic KV entry in separate routed invocations." ;;
+        cache) echo "Populate and match a deterministic cache entry in separate routed invocations." ;;
+        sql) echo "Execute a transactional SQL batch, then verify committed rows from a later routed invocation." ;;
+        durable-objects) echo "Write two objects' data, then verify the data stays separate in a later routed invocation." ;;
         storage) echo "Read and write declared paths, then probe traversal and quota boundaries." ;;
         node) echo "Load both common JavaScript module formats and use the supported file API." ;;
-        core-wasm) echo "Invoke the packaged Wasm export across disposable request VMs." ;;
+        core-wasm) echo "Invoke the packaged Wasm export through the selected VM mode." ;;
         component) echo "Run the included WebAssembly Component example." ;;
         wasi-p2) echo "Run portable HTTP, stream, clock, random, cleanup, and denial checks." ;;
         wasi-p3) echo "Run async ordering, backpressure, deadline, cancellation, and cleanup checks." ;;
@@ -386,16 +455,16 @@ action() {
 
 takeaway() {
     case "$1" in
-        isolation) echo "A failed request VM is disposable and does not poison recovery." ;;
+        isolation) echo "A failed invocation is retired conservatively and does not poison recovery under the selected VM mode." ;;
         policy) echo "The Worker cannot change its own permissions or usage limits." ;;
         ingress) echo "The result comes back out of the VM; another program must connect a real service." ;;
-        kv) echo "Configuration and application state can outlive disposable request VMs." ;;
-        cache) echo "Cached responses can be reused without coupling them to one request VM." ;;
-        sql) echo "Relational updates remain atomic even though request VMs are disposable." ;;
-        durable-objects) echo "Each Durable Object keeps its own data across temporary VMs." ;;
+        kv) echo "External application state is independent of VM or isolate lifetime." ;;
+        cache) echo "Cached responses can be reused independently of the selected VM mode." ;;
+        sql) echo "Relational updates remain atomic while VM mode controls execution lifetime." ;;
+        durable-objects) echo "Each Durable Object's external data stays separate across VM lifecycles." ;;
         storage) echo "Filesystem access remains named, bounded, and least-privileged." ;;
         node) echo "Node-style code can use included APIs and files but cannot control the host operating system." ;;
-        core-wasm) echo "Core Wasm composes with the same disposable VM lifecycle." ;;
+        core-wasm) echo "Core Wasm composes with the selected VM lifecycle." ;;
         component) echo "The WebAssembly Component example builds and runs in Workerd on Hyperlight." ;;
         wasi-p2|wasi-p3) echo "Portable interfaces remain narrow, bounded, and recoverable." ;;
         tcp-tls|udp|websocket|fetch) echo "Network access is denied by default; the host opens only listed destinations." ;;
@@ -414,7 +483,7 @@ result_lines() {
     case "$1" in
         isolation)
             echo "RESULT: The forced timeout returned HTTP 504."
-            echo "RESULT: The following request succeeded with clean VM state."
+            echo "RESULT: A later invocation succeeded under VM mode $active_vm_mode."
             ;;
         policy)
             echo "RESULT: The host applied the correct Worker's permissions and reset its usage counters."
@@ -425,16 +494,16 @@ result_lines() {
             echo "LIMIT: No scheduler or external queue service is connected by this demo."
             ;;
         kv)
-            echo "RESULT: The KV value round-tripped and remained available after VM replacement."
+            echo "RESULT: The KV value round-tripped across routed VM mode $active_vm_mode invocations."
             ;;
         cache)
-            echo "RESULT: The cached response survived a fresh VM reset."
+            echo "RESULT: The cached response matched in a later VM mode $active_vm_mode invocation."
             ;;
         sql)
-            echo "RESULT: The SQL batch committed transactionally and rows persisted after reset."
+            echo "RESULT: The SQL batch committed transactionally and a later VM mode $active_vm_mode invocation read the rows."
             ;;
         durable-objects)
-            echo "RESULT: Durable Object data survived VM replacement and stayed separate."
+            echo "RESULT: Durable Object data stayed separate across routed VM mode $active_vm_mode invocations."
             ;;
         storage)
             echo "RESULT: Packaged files, temporary files, devices, and named mounts behaved as declared."
@@ -445,7 +514,7 @@ result_lines() {
             echo "EXPECTED DENIAL: Unlisted packages, new processes, threads, and native add-ons stayed unavailable."
             ;;
         core-wasm)
-            echo "RESULT: The packaged Wasm export returned the expected value in disposable VMs."
+            echo "RESULT: The packaged Wasm export returned the expected value in VM mode $active_vm_mode."
             ;;
         component)
             echo "RESULT: The WebAssembly Component example built and ran in Workerd on Hyperlight."
@@ -527,6 +596,8 @@ render_demo() {
     print_wrapped "  " "$(takeaway "$demo")"
     printf '\n%bACTION%b\n' "$c_cyan" "$c_reset"
     print_wrapped "  " "$(action "$demo")"
+    printf '\n%bVM MODE%b\n' "$c_cyan" "$c_reset"
+    print_wrapped "  " "$(vm_mode_description "$active_vm_mode")"
     if [[ "$demo" == benchmark-resident ]]; then
         printf '\nLOAD DRIVER: %s\n' "$benchmark_load_driver"
         if [[ "$benchmark_load_driver" == vegeta ]]; then
@@ -766,9 +837,10 @@ print_demo_evidence() {
         kv)
             evidence_row "Runtime" "$(jq -r '.runtime' "$proof")"
             evidence_row "Write" "$(jq -r '"status=\(.kv.put.status), code=\(.kv.put.code)"' "$proof")"
-            evidence_row "VM 1 teardown" "$(jq -r '"\(.kv.put_vm_profile.vm_teardown_ms) ms"' "$proof")"
-            evidence_row "Fresh VM read" "$(jq -r '.kv.get_after_fresh_vm.value_base64' "$proof" | base64 -d)"
-            evidence_row "VM 2 teardown" "$(jq -r '"\(.kv.get_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Write profile" "$(jq -r '"teardown=\(.kv.put_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Later read" "$(jq -r '.kv.get_after_fresh_vm.value_base64' "$proof" | base64 -d)"
+            evidence_row "Read profile" "$(jq -r '"teardown=\(.kv.get_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "VM mode" "$(jq -r '.vm_mode' "$proof")"
             evidence_row "Backing file" "$(jq -r '.kv.backing_file' "$proof")"
             evidence_row "Clear down" "tools/hyperlight-demo --clear"
             evidence_row "Before command" "$(cat "$output_dir/kv-before-command.txt")"
@@ -784,10 +856,11 @@ print_demo_evidence() {
         cache)
             evidence_row "Runtime" "$(jq -r '.runtime' "$proof")"
             evidence_row "Populate" "$(jq -r '"status=\(.cache.put.status), code=\(.cache.put.code)"' "$proof")"
-            evidence_row "VM 1 teardown" "$(jq -r '"\(.cache.put_vm_profile.vm_teardown_ms) ms"' "$proof")"
-            evidence_row "Fresh VM match" "$(jq -r '"HTTP \(.cache.match_after_fresh_vm.cached_status)"' "$proof")"
+            evidence_row "Write profile" "$(jq -r '"teardown=\(.cache.put_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Later match" "$(jq -r '"HTTP \(.cache.match_after_fresh_vm.cached_status)"' "$proof")"
             evidence_row "Body" "$(jq -r '.cache.match_after_fresh_vm.body_base64' "$proof" | base64 -d)"
-            evidence_row "VM 2 teardown" "$(jq -r '"\(.cache.match_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Read profile" "$(jq -r '"teardown=\(.cache.match_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "VM mode" "$(jq -r '.vm_mode' "$proof")"
             evidence_row "Backing file" "$(jq -r '.cache.backing_file' "$proof")"
             evidence_row "Clear down" "tools/hyperlight-demo --clear"
             evidence_row "Before command" "$(cat "$output_dir/cache-before-command.txt")"
@@ -805,9 +878,10 @@ print_demo_evidence() {
             evidence_row "SQL 1" "$(jq -r '.sql.statements[0]' "$proof")"
             evidence_row "SQL 2" "$(jq -r '.sql.statements[1]' "$proof")"
             evidence_row "Transaction" "$(jq -r '"status=\(.sql.batch.status), statements=\(.sql.batch.results | length)"' "$proof")"
-            evidence_row "VM 1 teardown" "$(jq -r '"\(.sql.batch_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Write profile" "$(jq -r '"teardown=\(.sql.batch_vm_profile.vm_teardown_ms) ms"' "$proof")"
             evidence_row "SQL 3" "$(jq -r '.sql.statements[2]' "$proof")"
-            evidence_row "VM 2 teardown" "$(jq -r '"\(.sql.query_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Read profile" "$(jq -r '"teardown=\(.sql.query_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "VM mode" "$(jq -r '.vm_mode' "$proof")"
             evidence_row "Backing file" "$(jq -r '.sql.backing_file' "$proof")"
             evidence_row "Clear down" "tools/hyperlight-demo --clear"
             evidence_row "Before command" "$(cat "$output_dir/sql-before-command.txt")"
@@ -824,9 +898,10 @@ print_demo_evidence() {
             evidence_row "Runtime" "$(jq -r '.runtime' "$proof")"
             evidence_row "Object" "rooms / room-7 / generation 1"
             evidence_row "Write" "$(jq -r '"status=\(.durable_object.put.status), code=\(.durable_object.put.code)"' "$proof")"
-            evidence_row "VM 1 teardown" "$(jq -r '"\(.durable_object.put_vm_profile.vm_teardown_ms) ms"' "$proof")"
-            evidence_row "Fresh VM read" "$(jq -r '.durable_object.get_after_fresh_vm.value_base64' "$proof" | base64 -d)"
-            evidence_row "VM 2 teardown" "$(jq -r '"\(.durable_object.get_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Write profile" "$(jq -r '"teardown=\(.durable_object.put_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "Later read" "$(jq -r '.durable_object.get_after_fresh_vm.value_base64' "$proof" | base64 -d)"
+            evidence_row "Read profile" "$(jq -r '"teardown=\(.durable_object.get_vm_profile.vm_teardown_ms) ms"' "$proof")"
+            evidence_row "VM mode" "$(jq -r '.vm_mode' "$proof")"
             evidence_row "Backing file" "$(jq -r '.durable_object.backing_file' "$proof")"
             evidence_row "Clear down" "tools/hyperlight-demo --clear"
             evidence_row "Before command" "$(cat "$output_dir/durable-before-command.txt")"
@@ -1086,6 +1161,7 @@ print_demo_evidence() {
 
 render_preview() {
     local demo="$1"
+    active_vm_mode="$(demo_vm_mode "$demo")"
     render_demo "$demo"
     printf 'On success the presenter shows:\n'
     print_result_lines "$demo"
@@ -1095,10 +1171,9 @@ print_scope_context() {
     cat <<'EOF'
 Scope: this is a guided view of tested Workerd-on-Hyperlight features, not a
 claim of complete WinterTC, Web Platform, or Node.js compatibility. The Web
-APIs listed as working run directly. Features that need files, saved data, or
-networking go through host checks. TCP/TLS, UDP, and WebSocket demonstrate the
-real host broker; wiring Workerd's socket channels to that broker is still
-outstanding. The Worker cannot open anything else.
+APIs listed as working run through Workerd in Hyperlight. Features that need
+files, saved data, or networking go through host checks. The Worker cannot
+open anything else.
 Prior selected Node compatibility runs passed 409/409 and 518/518 cases.
 EOF
 }
@@ -1251,6 +1326,60 @@ start_server() {
     wait_for_server "$server_log"
 }
 
+# start_vm_server SERVER_LOG BUNDLE_PATH CAPABILITY_POLICY_JSON [WORKERD_ARGS...]
+#
+# Routes one ordinary functional demo through the selected VM mode. The
+# implementation-only restore mode names passed to workerd-demo stay hidden
+# behind WORKERD_VM_MODE/--vm-mode.
+start_vm_server() {
+    local server_log="$1" bundle="$2" capability_policy="${3:-{}}"
+    shift 3
+    local request_timeout_ms=30000
+    local index
+    for ((index = 1; index <= $#; index++)); do
+        if [[ "${!index}" == --request-timeout-ms && $((index + 1)) -le $# ]]; then
+            local next=$((index + 1))
+            request_timeout_ms="${!next}"
+            break
+        fi
+    done
+    case "$active_vm_mode" in
+        disposable)
+            start_server "$server_log" \
+                --bundle "$bundle" \
+                --restore-mode on-demand \
+                "$@"
+            ;;
+        prewarmed)
+            start_server "$server_log" \
+                --bundle "$bundle" \
+                --restore-mode prewarmed \
+                --max-concurrent-sandboxes 1 \
+                --queue-capacity 8 \
+                --prewarmed-sandboxes 2 \
+                --max-concurrent-restores 1 \
+                --warm-floor 1 \
+                --ready-low-watermark 1 \
+                --ready-high-watermark 2 \
+                "$@"
+            ;;
+        resident)
+            local dir pool apps config
+            dir="$(dirname "$server_log")"
+            config="$dir/vm-mode-host.json"
+            pool="$(jq -n '{kind:"resident",capacity:1,queue_capacity:8,max_requests_per_vm:null,max_lifetime_secs:null}')"
+            apps="$(jq -n \
+                --argjson app "$(app_config vm-mode-demo 127.0.0.1 \
+                    "$bundle" "$pool" none "" "$capability_policy" \
+                    "$(((request_timeout_ms + 999) / 1000))")" \
+                '[$app]')"
+            write_host_config "$config" "$apps"
+            start_workerd_host "$server_log" "$config" 127.0.0.1:8787
+            ;;
+        *) echo "internal error: unknown VM mode $active_vm_mode" >&2; return 2 ;;
+    esac
+}
+
 run_exact_test() {
     cargo +1.98.0 test --locked --lib "$1" -- --exact --nocapture
 }
@@ -1291,6 +1420,8 @@ app_config() {
     local app_id="$1" hostname="$2" bundle_path="$3" pool_json="$4"
     local affinity="${5:-none}"
     local snapshot_dir="${6:-}"
+    local capability_policy="${7:-{}}"
+    local execute_timeout_secs="${8:-30}"
     jq -n \
         --arg app_id "$app_id" \
         --arg hostname "$hostname" \
@@ -1298,12 +1429,14 @@ app_config() {
         --argjson pool "$pool_json" \
         --arg affinity "$affinity" \
         --arg snapshot_dir "$snapshot_dir" \
+        --argjson capability_policy "$capability_policy" \
+        --argjson execute_timeout_secs "$execute_timeout_secs" \
         '{
             route: {app_id: $app_id, hostnames: [$hostname], path_prefix: null},
             bundle_path: $bundle_path,
             scratch_memory_mb: 384,
-            execute_timeout_secs: 30,
-            capability_policy: {},
+            execute_timeout_secs: $execute_timeout_secs,
+            capability_policy: $capability_policy,
             pool: $pool,
             connection_affinity: $affinity
         } + (if $snapshot_dir == "" then {} else {snapshot_dir: $snapshot_dir} end)'
@@ -1810,6 +1943,68 @@ validate_benchmark_flags() {
 # non-zero on the first failed assertion.
 self_test() {
     local failures=0
+
+    assert_vm_mode_selection() {
+        local preview output temp_dir
+        vm_mode_explicit=true
+        vm_mode=resident
+        if [[ "$(demo_vm_mode benchmark-prewarmed)" != prewarmed ]]; then
+            echo "FAIL benchmark-prewarmed compatibility alias changed VM mode" >&2
+            failures=$((failures + 1))
+        fi
+        active_vm_mode=prewarmed
+        if ! jq -e '
+            .kind == "prewarmed" and
+            .max_concurrent_sandboxes == 2 and
+            .prewarmed_sandboxes == 3
+        ' <<<"$(vm_pool_json 2 8 3)" >/dev/null; then
+            echo "FAIL prewarmed VM mode did not route through a ready pool" >&2
+            failures=$((failures + 1))
+        fi
+        active_vm_mode=resident
+        if ! jq -e '.kind == "resident" and .capacity == 2' \
+            <<<"$(vm_pool_json 2 8 3)" >/dev/null; then
+            echo "FAIL resident VM mode did not route through resident capacity" >&2
+            failures=$((failures + 1))
+        fi
+        vm_mode_explicit=false
+        vm_mode=disposable
+        active_vm_mode=disposable
+        temp_dir="$(mktemp -d)"
+        if ! output="$(HYPERLIGHT_DEMO_OUTPUT="$temp_dir" WORKERD_VM_MODE=resident \
+            bash "$root/tools/hyperlight-demo" --describe sql 2>&1)"; then
+            echo "FAIL WORKERD_VM_MODE selector was not accepted" >&2
+            failures=$((failures + 1))
+        elif [[ "$output" != *"resident: a bounded capacity"* ]]; then
+            echo "FAIL WORKERD_VM_MODE selector was not rendered" >&2
+            failures=$((failures + 1))
+        fi
+        preview="$(HYPERLIGHT_DEMO_OUTPUT="$temp_dir" WORKERD_VM_MODE=resident \
+            bash "$root/tools/hyperlight-demo" \
+            --vm-mode prewarmed --describe sql 2>&1)"
+        if [[ "$preview" != *"prewarmed: one ready VM"* ||
+            "$preview" == *"resident: a bounded capacity"* ]]; then
+            echo "FAIL --vm-mode did not take precedence over WORKERD_VM_MODE" >&2
+            failures=$((failures + 1))
+        fi
+        if HYPERLIGHT_DEMO_OUTPUT="$temp_dir" WORKERD_VM_MODE=invalid \
+            bash "$root/tools/hyperlight-demo" --describe sql >/dev/null 2>&1; then
+            echo "FAIL invalid WORKERD_VM_MODE was accepted" >&2
+            failures=$((failures + 1))
+        fi
+        if HYPERLIGHT_DEMO_OUTPUT="$temp_dir" \
+            bash "$root/tools/hyperlight-demo" --vm-mode resident \
+            --demo wasi-p2 >"$temp_dir/not-a-demo.out" 2>&1; then
+            echo "FAIL host-only self-test was presented as a demo" >&2
+            failures=$((failures + 1))
+        elif ! grep -q 'unknown demo: wasi-p2' "$temp_dir/not-a-demo.out"; then
+            echo "FAIL removed self-test did not report an unknown demo" >&2
+            failures=$((failures + 1))
+        fi
+        rm -rf -- "$temp_dir"
+    }
+    assert_vm_mode_selection
+    unset -f assert_vm_mode_selection
 
     assert_alloc() {
         local total="$1" parts="$2" expected="$3"
@@ -2526,7 +2721,7 @@ PY
     fi
 
     if ((failures == 0)); then
-        echo "self-test: all allocate_evenly, benchmark-flag-validation, vegeta-selection/display, vegeta-EOF-filtering, helper-executability, post-signal-probe-classification, phase-b-batch-sizing, hey-request-snapping, request-conservation, request-conservation-fairness, launch_hey_jobs-barrier-timing, monotonic-clock, and progress-bar assertions passed"
+        echo "self-test: all VM-mode selector/routing, allocate_evenly, benchmark-flag-validation, vegeta-selection/display, vegeta-EOF-filtering, helper-executability, post-signal-probe-classification, phase-b-batch-sizing, hey-request-snapping, request-conservation, request-conservation-fairness, launch_hey_jobs-barrier-timing, monotonic-clock, and progress-bar assertions passed"
         return 0
     fi
     echo "self-test: $failures assertion(s) failed" >&2
@@ -3474,14 +3669,13 @@ run_resident() {
 run_multi_app() {
     local dir="$output_dir/multi-app"
     mkdir -p "$dir"
-    local resident_pool disposable_pool apps
-    resident_pool="$(jq -n '{kind:"resident", capacity:1, queue_capacity:4, max_requests_per_vm:null, max_lifetime_secs:null}')"
-    disposable_pool="$(jq -n '{kind:"disposable", max_concurrent_sandboxes:4, queue_capacity:16}')"
+    local selected_pool apps
+    selected_pool="$(vm_pool_json 2 16 3)"
     apps="$(jq -n \
         --argjson a "$(app_config app-a a.test \
-            "$root/examples/workerd-bundles/acceptance.json" "$resident_pool")" \
+            "$root/examples/workerd-bundles/acceptance.json" "$selected_pool")" \
         --argjson b "$(app_config app-b b.test \
-            "$root/examples/workerd-bundles/acceptance.json" "$disposable_pool")" \
+            "$root/examples/workerd-bundles/acceptance.json" "$selected_pool")" \
         '[$a, $b]')"
     write_host_config "$dir/config.json" "$apps"
     start_workerd_host "$dir/server.log" "$dir/config.json" 127.0.0.1:8181
@@ -3493,9 +3687,9 @@ run_multi_app() {
         --header "Host: a.test" \
         http://127.0.0.1:8181/__hyperlight/status \
         | tee "$dir/status.json" \
-        | jq -e '
-            (map(select(.app_id == "app-a"))[0].kind == "resident") and
-            (map(select(.app_id == "app-b"))[0].kind == "disposable")
+        | jq -e --arg mode "$active_vm_mode" '
+            (map(select(.app_id == "app-a"))[0].kind == $mode) and
+            (map(select(.app_id == "app-b"))[0].kind == $mode)
         ' >/dev/null
     stop_processes
     echo "Both apps were served correctly and independently from one process and port."
@@ -3505,7 +3699,7 @@ run_orchestrator_contract() {
     local dir="$output_dir/orchestrator-contract"
     mkdir -p "$dir"
     local pool apps
-    pool="$(jq -n '{kind:"disposable", max_concurrent_sandboxes:4, queue_capacity:16}')"
+    pool="$(vm_pool_json 4 16 5)"
     apps="$(jq -n --argjson app "$(app_config contract contract.test \
         "$root/examples/workerd-bundles/acceptance.json" "$pool")" '[$app]')"
     write_host_config "$dir/config.json" "$apps"
@@ -3519,7 +3713,8 @@ run_orchestrator_contract() {
     curl --fail-with-body --silent --show-error \
         --header "Host: contract.test" \
         http://127.0.0.1:8182/__hyperlight/status >"$dir/status.json"
-    jq -e '.[0].app_id == "contract" and .[0].kind == "disposable"' \
+    jq -e --arg mode "$active_vm_mode" \
+        '.[0].app_id == "contract" and .[0].kind == $mode' \
         "$dir/status.json" >/dev/null
     kill -TERM "$demo_pid"
     local exit_code=0
@@ -3533,11 +3728,10 @@ run_orchestrator_contract() {
 run_isolation() {
     local dir="$output_dir/isolation"
     mkdir -p "$dir"
-    start_server "$dir/server.log" \
-        --bundle "$root/examples/workerd-bundles/acceptance.json" \
+    start_vm_server "$dir/server.log" \
+        "$root/examples/workerd-bundles/acceptance.json" '{}' \
         --scratch-mb 384 \
         --request-timeout-ms 500 \
-        --restore-mode on-demand \
         --max-concurrent-sandboxes 1 \
         --queue-capacity 1
     curl --fail-with-body --silent --show-error \
@@ -3607,6 +3801,7 @@ ensure_capability_proof() {
         344 \
         "$state_dir" \
         "$scope" \
+        "$active_vm_mode" \
         >"$temporary"; then
         rm -f -- "$temporary"
         return 1
@@ -3614,7 +3809,8 @@ ensure_capability_proof() {
     if [[ "$scope" == sql ]]; then
         check_capability_evidence \
             "$temporary" "runtime" \
-            '.runtime == "workerd-on-hyperlight"' '.runtime' &&
+            ".runtime == \"workerd-on-hyperlight\" and .vm_mode == \"$active_vm_mode\"" \
+            '{runtime, vm_mode}' &&
             check_capability_evidence \
                 "$temporary" "SQL rows" \
                 '.sql.query_after_fresh_vm.results[0].rows == [[{"type":"integer","value":1},{"type":"text","value":"Ada"}]]' \
@@ -3627,7 +3823,8 @@ ensure_capability_proof() {
     else
         check_capability_evidence \
             "$temporary" "runtime" \
-            '.runtime == "workerd-on-hyperlight"' '.runtime' &&
+            ".runtime == \"workerd-on-hyperlight\" and .vm_mode == \"$active_vm_mode\"" \
+            '{runtime, vm_mode}' &&
             check_capability_evidence \
                 "$temporary" "scheduled outcome" \
                 '.scheduled.outcome == "ok"' '.scheduled' &&
@@ -3760,10 +3957,17 @@ run_storage() {
     local rw="$dir/scratch"
     mkdir -p "$ro" "$rw"
     printf 'fixture-read-ok\n' >"$ro/message.txt"
-    start_server "$dir/server.log" \
-        --bundle "$root/examples/workerd-bundles/workerd-vfs-evidence.json" \
+    local policy
+    policy="$(jq -n \
+        --arg ro "$ro" \
+        --arg rw "$rw" \
+        '{storage:[
+            {name:"readonly",host_path:$ro,mode:"read_only",max_operations:128,max_read_bytes:1048576,max_write_bytes:1},
+            {name:"scratch",host_path:$rw,mode:"read_write",max_operations:16,max_read_bytes:1048576,max_write_bytes:16}
+        ]}')"
+    start_vm_server "$dir/server.log" \
+        "$root/examples/workerd-bundles/workerd-vfs-evidence.json" "$policy" \
         --scratch-mb 384 \
-        --restore-mode on-demand \
         --storage-ro readonly="$ro" \
         --storage-rw scratch="$rw" \
         --storage-max-operations scratch=16 \
@@ -3781,10 +3985,17 @@ run_node() {
     local dir="$output_dir/node"
     mkdir -p "$dir/readonly" "$dir/scratch"
     printf 'fixture-read-ok\n' >"$dir/readonly/message.txt"
-    start_server "$dir/server.log" \
-        --bundle "$root/examples/workerd-bundles/workerd-vfs-evidence.json" \
+    local policy
+    policy="$(jq -n \
+        --arg ro "$dir/readonly" \
+        --arg rw "$dir/scratch" \
+        '{storage:[
+            {name:"readonly",host_path:$ro,mode:"read_only",max_operations:128,max_read_bytes:1048576,max_write_bytes:1},
+            {name:"scratch",host_path:$rw,mode:"read_write",max_operations:128,max_read_bytes:1048576,max_write_bytes:65536}
+        ]}')"
+    start_vm_server "$dir/server.log" \
+        "$root/examples/workerd-bundles/workerd-vfs-evidence.json" "$policy" \
         --scratch-mb 384 \
-        --restore-mode on-demand \
         --storage-ro readonly="$dir/readonly" \
         --storage-rw scratch="$dir/scratch"
     "$root/tools/run-workerd-vfs-demo.sh" --output-dir "$dir/vfs" bundle
@@ -3796,11 +4007,10 @@ run_wintertc() {
     shift
     local dir="$output_dir/$name"
     mkdir -p "$dir"
-    start_server "$dir/server.log" \
-        --bundle "$root/examples/workerd-bundles/workerd-wintertc-demo.json" \
+    start_vm_server "$dir/server.log" \
+        "$root/examples/workerd-bundles/workerd-wintertc-demo.json" '{}' \
         --scratch-mb 384 \
         --request-timeout-ms 30000 \
-        --restore-mode on-demand \
         --max-concurrent-sandboxes 4 \
         --queue-capacity 32
     "$root/tools/run-wintertc-demo.sh" \
@@ -3833,8 +4043,14 @@ run_component() {
     ((generated_bytes <= 48 * 1024))
     ((aggregate_bytes <= 48 * 1024))
     cargo +1.98.0 run --release --locked --example workerd-component-proof \
+        -- \
+        "$root/build-elfloader/workerd-executor/rootfs.img" \
+        "$root/build-elfloader/workerd-executor/executor" \
+        344 \
+        "$active_vm_mode" \
         >"$dir/proof.json"
-    jq -e '
+    jq -e --arg mode "$active_vm_mode" '
+        .vm_mode == $mode and
         .iterations == 100 and
         (.routes | map(.status) == [200, 200, 400, 200, 413])
     ' "$dir/proof.json" >/dev/null
@@ -3914,10 +4130,24 @@ PY
         sleep 0.1
     done
     curl --silent --fail http://127.0.0.1:18080/ok >/dev/null
-    start_server "$dir/server.log" \
-        --bundle "$root/examples/workerd-bundles/fetch-policy-demo.json" \
+    local policy
+    policy="$(jq -n '{fetch:{
+        hosts:["localhost"],
+        schemes:["http"],
+        ports:[18080],
+        methods:[],
+        ip_ranges:[],
+        credential:null,
+        paths:[],
+        query_parameters:{},
+        body_policy:null,
+        allow_loopback:true,
+        allow_private:false,
+        allow_metadata:false
+    }}')"
+    start_vm_server "$dir/server.log" \
+        "$root/examples/workerd-bundles/fetch-policy-demo.json" "$policy" \
         --scratch-mb 384 \
-        --restore-mode on-demand \
         --fetch-loopback-port 18080
     "$root/tools/run-workerd-fetch-policy-demo.sh" \
         --output-dir "$dir/checks" \
@@ -4372,8 +4602,7 @@ run_benchmark_multi_app() {
     log_line "$run_log" "benchmark-multi-app start: apps=$benchmark_apps" \
         "load_requests=$benchmark_load_requests concurrency=$benchmark_concurrency" \
         "hey_max_parallel_jobs=$hey_max_parallel_jobs hey_ramp_ms=$hey_ramp_ms" \
-        "resident(even)=max_requests_per_vm=unset max_lifetime_secs=unset" \
-        "disposable(odd)=one sandbox per request, no pool lifecycle limits"
+        "vm_mode=$active_vm_mode"
 
     local -a req_alloc conc_alloc
     allocate_evenly "$benchmark_load_requests" "$benchmark_apps" req_alloc
@@ -4401,16 +4630,10 @@ run_benchmark_multi_app() {
     local -a app_json_lines
     for ((i = 0; i < benchmark_apps; i++)); do
         local pool
-        if ((i % 2 == 0)); then
-            pool="$(jq -n '{kind:"resident", capacity:4, queue_capacity:64, max_requests_per_vm:null, max_lifetime_secs:null}')"
-        else
-            pool="$(jq -n '{kind:"disposable", max_concurrent_sandboxes:4, queue_capacity:64}')"
-        fi
+        pool="$(vm_pool_json 4 64 5)"
         app_json_lines+=("$(app_config "app-$i" "app-$i.bench" \
             "$root/examples/workerd-bundles/workerd-pool-benchmark.json" "$pool")")
-        local pool_kind
-        ((i % 2 == 0)) && pool_kind="resident" || pool_kind="disposable"
-        log_line "$run_log" "app app-$i config generated: pool=$pool_kind"
+        log_line "$run_log" "app app-$i config generated: vm_mode=$active_vm_mode"
     done
     local apps_json
     apps_json="$(printf '%s\n' "${app_json_lines[@]}" | jq -s '.')"
@@ -4619,7 +4842,7 @@ run_benchmark_orchestrator_contract() {
     local i
     for ((i = 0; i < benchmark_apps; i++)); do
         local pool
-        pool="$(jq -n '{kind:"disposable", max_concurrent_sandboxes:4, queue_capacity:64}')"
+        pool="$(vm_pool_json 4 64 5)"
         app_json_lines+=("$(app_config "drain-$i" "drain-$i.bench" \
             "$root/examples/workerd-bundles/workerd-drain-benchmark.json" "$pool")")
     done
@@ -4941,6 +5164,7 @@ run_demo_command() {
 
 run_one() {
     local demo="$1"
+    active_vm_mode="$(demo_vm_mode "$demo")"
     local log="$output_dir/$demo.log"
     mkdir -p "$output_dir"
     render_demo "$demo"
@@ -5010,6 +5234,19 @@ while (($#)); do
             }
             mode=one
             selected="$2"
+            shift 2
+            ;;
+        --vm-mode)
+            (($# >= 2)) || {
+                echo "--vm-mode requires a value" >&2
+                exit 2
+            }
+            if ! validate_vm_mode "$2"; then
+                echo "--vm-mode must be disposable, prewarmed, or resident; got: $2" >&2
+                exit 2
+            fi
+            vm_mode="$2"
+            vm_mode_explicit=true
             shift 2
             ;;
         --list)
@@ -5153,6 +5390,11 @@ while (($#)); do
             ;;
     esac
 done
+
+if ! validate_vm_mode "$vm_mode"; then
+    echo "WORKERD_VM_MODE must be disposable, prewarmed, or resident; got: $vm_mode" >&2
+    exit 2
+fi
 
 if [[ "$benchmark_load_requests_explicit" != true ]]; then
     benchmark_load_requests=$((benchmark_apps * 1000))

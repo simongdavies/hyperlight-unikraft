@@ -194,6 +194,7 @@ class SetupTests(unittest.TestCase):
         )
         self.assertTrue((expected.parent / EXECUTOR).is_file())
         self.assertEqual(len((self.root / "self-tests").read_text().splitlines()), 2)
+        self.assertIn(["just", "guests"], self.trace())
         repeated = self.run_setup()
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertIn("Reusing the validated Workerd executor", repeated.stdout)

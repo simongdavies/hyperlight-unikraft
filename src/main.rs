@@ -1035,6 +1035,7 @@ fn workerd_host_surrogate_capacity(args: &WorkerdHostArgs) -> usize {
         .iter()
         .map(|app| match &app.pool {
             AppPoolConfig::Disposable(pool) => pool.max_concurrent_sandboxes,
+            AppPoolConfig::Prewarmed(pool) => pool.max_concurrent_sandboxes,
             AppPoolConfig::Resident(pool) => pool.capacity,
         })
         .sum()

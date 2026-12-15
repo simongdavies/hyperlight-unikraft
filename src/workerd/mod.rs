@@ -42,7 +42,7 @@ mod webhook;
 
 pub use app_registry::{
     AppConfig, AppHandle, AppIdentity, AppPoolConfig, AppRegistry, AppRegistryError, AppRoute,
-    ConnectionAffinity, DisposablePoolConfig, FetchPolicyConfig, HostConfig,
+    ConnectionAffinity, DisposablePoolConfig, FetchPolicyConfig, HostConfig, PrewarmedPoolConfig,
     ResidentPoolConfigJson, StorageBindingConfig, StorageMode, WorkerCapabilityPolicyConfig,
 };
 pub use bindings::{LogicalBindingConfig, LogicalBindingsPolicy, LogicalBudgetScope};

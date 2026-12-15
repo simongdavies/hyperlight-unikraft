@@ -16,9 +16,10 @@
 
 use super::{
     Error, FetchBroker, FetchBrokerConfig, FetchLimits, FetchPolicy, PoolSubmitError,
-    RequestEnvelope, RequestExecution, ResidentHandle, ResidentPolicy, ResidentPoolConfig,
-    ResidentWorkerPool, StorageBinding, StoragePolicy, TimerLimits, WorkerBundle,
-    WorkerCapabilityPolicy, WorkerPoolRestoreMode, WorkerRequestPool, WorkerVersionSandbox,
+    PrewarmPolicy, RequestEnvelope, RequestExecution, ResidentHandle, ResidentPolicy,
+    ResidentPoolConfig, ResidentWorkerPool, StorageBinding, StoragePolicy, TimerLimits,
+    WorkerBundle, WorkerCapabilityPolicy, WorkerPoolRestoreMode, WorkerRequestPool,
+    WorkerVersionSandbox,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -276,6 +277,19 @@ pub struct DisposablePoolConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PrewarmedPoolConfig {
+    pub max_concurrent_sandboxes: usize,
+    pub queue_capacity: usize,
+    pub prewarmed_sandboxes: usize,
+    pub max_concurrent_restores: usize,
+    pub warm_floor: usize,
+    pub ready_low_watermark: usize,
+    pub ready_high_watermark: usize,
+    pub max_replenish_batch: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResidentPoolConfigJson {
     pub capacity: usize,
     pub queue_capacity: usize,
@@ -302,6 +316,7 @@ impl From<ResidentPoolConfigJson> for ResidentPoolConfig {
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
 pub enum AppPoolConfig {
     Disposable(DisposablePoolConfig),
+    Prewarmed(PrewarmedPoolConfig),
     Resident(ResidentPoolConfigJson),
 }
 
@@ -399,6 +414,11 @@ pub enum AppHandle {
         pool: WorkerRequestPool,
         identity: AppIdentity,
     },
+    Prewarmed {
+        app_id: String,
+        pool: WorkerRequestPool,
+        identity: AppIdentity,
+    },
     Resident {
         app_id: String,
         pool: ResidentWorkerPool,
@@ -421,6 +441,7 @@ impl AppHandle {
     pub fn identity(&self) -> &AppIdentity {
         match self {
             Self::Disposable { identity, .. }
+            | Self::Prewarmed { identity, .. }
             | Self::Resident { identity, .. }
             | Self::Instances { identity, .. } => identity,
         }
@@ -432,6 +453,7 @@ impl AppHandle {
     pub fn app_id(&self) -> &str {
         match self {
             Self::Disposable { app_id, .. }
+            | Self::Prewarmed { app_id, .. }
             | Self::Resident { app_id, .. }
             | Self::Instances { app_id, .. } => app_id,
         }
@@ -444,7 +466,9 @@ impl AppHandle {
     /// or surfaced here.
     pub fn affinity(&self) -> ConnectionAffinity {
         match self {
-            Self::Disposable { .. } | Self::Instances { .. } => ConnectionAffinity::None,
+            Self::Disposable { .. } | Self::Prewarmed { .. } | Self::Instances { .. } => {
+                ConnectionAffinity::None
+            }
             Self::Resident { affinity, .. } => *affinity,
         }
     }
@@ -457,7 +481,7 @@ impl AppHandle {
     /// is enforced once, at the call site, not duplicated here.
     pub fn reserve(&self) -> Option<ResidentHandle> {
         match self {
-            Self::Disposable { .. } | Self::Instances { .. } => None,
+            Self::Disposable { .. } | Self::Prewarmed { .. } | Self::Instances { .. } => None,
             Self::Resident { pool, .. } => pool.reserve(),
         }
     }
@@ -470,6 +494,7 @@ impl AppHandle {
     ) -> std::result::Result<(), PoolSubmitError> {
         match self {
             Self::Disposable { pool, .. } => pool.try_submit(request, timeout, completion),
+            Self::Prewarmed { pool, .. } => pool.try_submit(request, timeout, completion),
             Self::Resident { pool, .. } => pool.try_submit(request, timeout, completion),
             Self::Instances { .. } => {
                 completion(RequestExecution {
@@ -493,6 +518,9 @@ impl AppHandle {
     ) -> std::result::Result<(), PoolSubmitError> {
         match self {
             Self::Disposable { pool, .. } => {
+                pool.try_submit_invocation(request, timeout, completion)
+            }
+            Self::Prewarmed { pool, .. } => {
                 pool.try_submit_invocation(request, timeout, completion)
             }
             Self::Resident { pool, .. } => pool.try_submit_invocation(request, timeout, completion),
@@ -521,6 +549,9 @@ impl AppHandle {
             Self::Disposable { pool, .. } => {
                 pool.try_submit_cancellable(request, timeout, cancellation, completion)
             }
+            Self::Prewarmed { pool, .. } => {
+                pool.try_submit_cancellable(request, timeout, cancellation, completion)
+            }
             Self::Resident { pool, .. } => {
                 pool.try_submit_cancellable(request, timeout, cancellation, completion)
             }
@@ -538,6 +569,9 @@ impl AppHandle {
     ) -> std::result::Result<(), PoolSubmitError> {
         match self {
             Self::Disposable { pool, .. } => {
+                pool.try_submit_stream(request, websocket, ingress, timeout, completion)
+            }
+            Self::Prewarmed { pool, .. } => {
                 pool.try_submit_stream(request, websocket, ingress, timeout, completion)
             }
             Self::Resident { pool, .. } => {
@@ -595,6 +629,24 @@ impl AppHandle {
                     "queued": status.queued,
                     "queue_capacity": status.queue_capacity,
                     "prewarmed_inventory": status.prewarmed_inventory,
+                })
+            }
+            Self::Prewarmed {
+                app_id,
+                pool,
+                identity,
+            } => {
+                let status = pool.status();
+                serde_json::json!({
+                    "app_id": app_id,
+                    "identity": identity,
+                    "kind": "prewarmed",
+                    "admitted": status.admitted,
+                    "active": status.active,
+                    "queued": status.queued,
+                    "queue_capacity": status.queue_capacity,
+                    "prewarmed_inventory": status.prewarmed_inventory,
+                    "prewarmed_ready": status.ready,
                 })
             }
             Self::Resident {
@@ -947,6 +999,35 @@ impl AppRegistry {
                                             source,
                                         })?;
                                         AppHandle::Disposable {
+                                            app_id,
+                                            pool,
+                                            identity,
+                                        }
+                                    }
+                                    AppPoolConfig::Prewarmed(pool_config) => {
+                                        let policy = PrewarmPolicy {
+                                            warm_floor: pool_config.warm_floor,
+                                            ready_low_watermark: pool_config.ready_low_watermark,
+                                            ready_high_watermark: pool_config.ready_high_watermark,
+                                            max_replenish_batch: pool_config.max_replenish_batch,
+                                            diagnostic_no_refill_wave: None,
+                                        };
+                                        let pool = WorkerRequestPool::with_restore_mode(
+                                            worker,
+                                            pool_config.max_concurrent_sandboxes,
+                                            pool_config.queue_capacity,
+                                            WorkerPoolRestoreMode::Prewarmed {
+                                                sandboxes: pool_config.prewarmed_sandboxes,
+                                                max_concurrent_restores: pool_config
+                                                    .max_concurrent_restores,
+                                                policy,
+                                            },
+                                        )
+                                        .map_err(|source| AppRegistryError::PoolInit {
+                                            app_id: app_id.clone(),
+                                            source,
+                                        })?;
+                                        AppHandle::Prewarmed {
                                             app_id,
                                             pool,
                                             identity,

@@ -131,7 +131,7 @@ Preview the complete audience-facing narration without KVM or built artifacts:
 
 ```bash
 tools/hyperlight-demo --preview
-tools/hyperlight-demo --describe sql
+tools/hyperlight-demo --vm-mode resident --describe sql
 ```
 
 `--preview` shows the narration for every demo. `--describe NAME` shows one
@@ -150,8 +150,9 @@ copy-paste `cat ... | jq -r ...` command that renders the full source with
 module labels. The capability proof uses the checked-in files under
 `examples/workerd-capability-workers/`, so the displayed code is the same
 source compiled into the proof executable. Component demos show both their
-entry module and generated JavaScript module. Host-only WASI and network-broker
-demos state explicitly that they do not run JavaScript inside Workerd.
+entry module and generated JavaScript module. Low-level WASI and network-broker
+contract checks remain test targets; they
+are not presented as Workerd functional demos.
 
 Run the guided interactive journey:
 
@@ -163,12 +164,17 @@ Run every demo unattended, or select one:
 
 ```bash
 tools/hyperlight-demo --all
-tools/hyperlight-demo --demo kv
-tools/hyperlight-demo --demo benchmark-prewarmed
+tools/hyperlight-demo --vm-mode disposable --demo kv
+WORKERD_VM_MODE=prewarmed tools/hyperlight-demo --demo kv
+WORKERD_VM_MODE=resident tools/hyperlight-demo --demo sql
 ```
 
-`just workerd-demos --demo resident` runs the same presenter through the
-justfile.
+`--vm-mode` overrides `WORKERD_VM_MODE`. Both accept only `disposable`,
+`prewarmed`, or `resident`. The existing `benchmark-on-demand`,
+`benchmark-prewarmed`, and `resident` demo names remain compatibility aliases
+for those VM modes and pin their historical mode so unattended `--all` runs
+still exercise all three. `just workerd-demos --demo sql --vm-mode resident`
+runs the same presenter through the justfile.
 
 Clear all generated output for this checkout before a presentation:
 
@@ -189,22 +195,17 @@ failing stage, artifact location, and final 30 log lines.
 
 | Demo | What it shows | Expected result |
 |---|---|---|
-| `isolation` | Timeout disposal and fresh-VM recovery | HTTP 504 is followed by a successful clean request |
+| `isolation` | Timeout recovery in the selected VM mode | HTTP 504 is followed by a successful clean invocation |
 | `policy` | Who is running, permissions, usage limits, activity log, and reset | The host applies the correct Worker's rules; the Worker cannot change them |
-| `ingress` | Scheduled events and message batches | A host passes an event or batch through the VM and receives completion, acknowledge, or retry decisions |
-| `kv` | KV key/value data | Stored data remains after the temporary VM is replaced |
-| `cache` | Cache API | Cached state survives a fresh VM reset |
-| `sql` | SQL transactions | A transactional batch commits atomically and persists across reset |
-| `durable-objects` | Durable Objects | Each object's data stays separate and survives VM replacement |
+| `ingress` | Scheduled events and message batches | A host passes an event or batch through the selected VM mode and receives completion, acknowledge, or retry decisions |
+| `kv` | KV key/value data | Stored data is available to a later routed invocation |
+| `cache` | Cache API | Cached state is available to a later routed invocation |
+| `sql` | SQL transactions | A transactional batch commits atomically and is visible to a later routed invocation |
+| `durable-objects` | Durable Objects | Each object's data stays separate and is visible to a later routed invocation |
 | `storage` | Packaged files and host folders | Packaged files and host-allowed folders work; all other host paths, read-only writes, and excess use are denied |
 | `node` | Node-style modules and files | Included modules and allowed files work; processes, worker threads, native add-ons, and other host files remain unavailable |
-| `core-wasm` | Core WebAssembly | The packaged Wasm export runs in disposable request VMs |
+| `core-wasm` | Core WebAssembly | The packaged Wasm export runs in the selected VM mode |
 | `component` | WebAssembly Component example | The example builds and runs in Workerd on Hyperlight |
-| `wasi-p2` | WASI Preview 2 executable contract | A standalone proof prints observed HTTP, stream, clock, random, CLI, quota, and denial results |
-| `wasi-p3` | WASI Preview 3 executable contract | A standalone proof prints observed future, stream-ordering, backpressure, cancellation, and import-policy results |
-| `tcp-tls` | TCP and encrypted TCP broker boundary | Real local TCP and TLS 1.3 exchanges pass through the host broker; denied destinations fail before connect |
-| `udp` | Controlled UDP broker boundary | Real bounded datagrams work only for host-approved destinations |
-| `websocket` | Controlled WebSocket broker boundary | Real local WebSocket exchanges enforce endpoint, message-size, lifetime, reset, and denial rules |
 | `web-apis` | WinterTC and Web APIs | Timers, streams, handlers, MessagePort, and state reset pass |
 | `fetch` | Constrained outbound fetch | One declared loopback service works; other routes and redirects stay bounded |
 | `resident` | Reusable resident VM | A resident VM serves several sequential requests without teardown, then is explicitly retired once it crosses its configured request limit |
@@ -229,8 +230,9 @@ the presenter. Each demo:
 2. creates a new empty database;
 3. prints a copy-paste `sqlite3 -readonly` command that proves the database has
    zero application tables;
-4. performs the write and fresh-VM read through Workerd;
-5. prints measured VM teardown times;
+4. performs the write and later read through Workerd's selected VM mode;
+5. prints per-invocation VM profiles, including zero teardown where a
+   resident VM remains alive;
 6. prints the database path and SHA-256; and
 7. prints a second copy-paste `sqlite3 -readonly` command plus the unmodified
    CLI rows.
@@ -239,12 +241,6 @@ The proof executable has exited before the second CLI query runs. An audience
 member can paste the displayed command into another terminal and query the same
 backing file directly. Raw JSON, CLI output, hashes, and logs remain below
 `demo-output/`.
-
-The WASI P2 and P3 entries run standalone proof executables rather than parsing
-unit-test names. Their complete JSON output is saved as
-`demo-output/wasi-p2-proof.json` and `demo-output/wasi-p3-proof.json`. These are
-typed host-interface contract demonstrations; they are not claims that a
-native WASI component was loaded inside the Workerd VM.
 
 ## Compatibility at a glance
 
@@ -270,7 +266,7 @@ and cryptography.
 | Network clients | Outbound fetch through a Workerd request VM; TCP/TLS, UDP, and WebSocket through the separately tested host broker | Denied by default; the current sandbox executor does not yet connect Workerd's standard socket APIs to the host broker |
 | Files | Packaged files, fresh temporary files, supported device files, and specific host folders granted to the Worker | Every other host path is inaccessible; temporary files are discarded with the VM |
 | Saved application data | KV, Cache, SQL, and Durable Objects backed by host-kept data | Access is limited to configured services and allowed operations |
-| Request isolation | A fresh VM and fresh mutable module state for each request or event | VM-local state does not persist after the VM is destroyed |
+| VM isolation | `disposable` and `prewarmed` use fresh mutable module state for every invocation; `resident` retains guest state on bounded live owners | State persistence follows the selected VM mode, while external host data is separately controlled |
 | Code and WebAssembly | Bundled JavaScript modules, core Wasm, and the WebAssembly Component example | `eval()`, `new Function()`, native add-ons, arbitrary host extensions, and native Component Model loading are unavailable |
 
 ### Node compatibility
@@ -295,30 +291,30 @@ compatibility.
 ### What the Hyperlight integration changes
 
 Workerd already provides the features in the middle column. The integration
-runs untrusted Worker code in temporary VMs and applies host rules to the
-external interfaces they use.
+runs untrusted Worker code in the selected VM mode and applies host rules to
+the external interfaces it uses.
 
 | Feature | What Workerd already does | What this project adds |
 |---|---|---|
-| Temporary VM for each request | Runs JavaScript requests and events in isolated runtimes | Runs each request or event in a small temporary VM and destroys it afterward; a timeout does not poison the next request |
-| Fast VM startup | Starts and manages its normal runtime processes | Saves a ready VM image, restores it on demand, or keeps an adaptive pool ready. An app can instead choose a bounded pool of resident VMs that each serve several requests before being recycled, alongside the unchanged disposable behavior |
+| VM mode | Runs JavaScript requests and events in isolated runtimes | Routes every invocation through `disposable`, `prewarmed`, or `resident` with explicit ownership and retirement |
+| Fast VM startup | Starts and manages its normal runtime processes | `disposable` restores VMs as needed, `prewarmed` maintains bounded ready inventory, and `resident` retains bounded live owners |
 | Multi-app hosting | Serves one application per process | `workerd-host` serves multiple independently configured apps from one process, routed by hostname and optional path prefix |
 | Orchestration contract | Managed by its own process supervisor | `workerd-host` exposes `/__hyperlight/{healthz,readyz,status}` and drains in-flight requests to a deterministic exit code on `SIGTERM`/`SIGINT`, so an external orchestrator (not part of this project) can supervise it |
 | Worker permissions and limits | Uses configuration, bindings, and runtime limits | Before a VM starts, the host selects the Worker bundle and registers its allowed network, timer, and file services. Each external operation is sent to the host, which checks the policy, performs or denies the operation, and counts usage. A replacement VM gets fresh per-request counters, while Worker code cannot read or change the host policy. |
 | Scheduled events and message batches | Runs scheduled and queue handlers for supplied events | Passes a scheduled event or logical queue name plus message batch into the VM and returns completion, acknowledge, retry, batch-retry, or no-retry decisions |
-| KV, Cache, SQL, and Durable Objects | Provides these APIs and configured local or remote data services | Connects them to host-kept data that survives destruction of the temporary VM |
+| KV, Cache, SQL, and Durable Objects | Provides these APIs and configured local or remote data services | Connects them to host-kept data that survives VM retirement or mode transition |
 | Host folders | Provides bundle files, directory services, and virtual Node files | Before launch, the host opens each allowed folder and exposes it at a fixed path inside the VM. Worker code can use paths only inside that folder. The host blocks path escapes and writes to read-only folders, counts operations and transferred bytes, and rejects further access when the configured limit is reached. |
 | TCP and TLS | Workerd has standard outbound socket APIs. | The host broker performs real TCP and TLS 1.3 exchanges, checks policy before connect, owns trust roots, audits activity, and invalidates handles between assignments. Connecting Workerd's socket channel to this broker remains outstanding. |
 | WebSockets | Workerd can create and use WebSocket connections. | The host broker performs real WebSocket exchanges and enforces endpoint, message-size, lifetime, and assignment-reset rules. Connecting Workerd's WebSocket channel to this broker remains outstanding. |
 | UDP | UDP support depends on which Workerd API is being used. | The host broker performs real UDP exchanges and checks address, port, and message size before send. Connecting a Workerd UDP API to this broker remains outstanding. |
-| WASI and Components | Supports core Wasm and Worker APIs | Runs executable typed-contract proofs for selected WASI Preview 2 and Preview 3 host interfaces and runs the included WebAssembly Component example. Native WASI Component loading in the Workerd VM is not claimed. |
+| WASI and Components | Supports core Wasm and Worker APIs | Runs the WebAssembly Component example through the selected Workerd VM mode. Native Component Model loading in the VM is not claimed. |
 | Measurements | Provides its own runtime diagnostics | Shows how many VMs are ready, running, waiting, or being cleaned up, plus time spent in each step |
 
 ### Scheduled jobs and external queues
 
 This project is not a scheduler and does not connect an external queue product.
 A host supplies the scheduled event or message batch. For queued work, the
-boundary carries a logical queue name and batch into the temporary VM and
+boundary carries a logical queue name and batch through the selected VM mode and
 returns acknowledge or retry decisions. A separate host adapter is still
 required to read from and write to a real queue service and apply those
 decisions.
@@ -382,7 +378,7 @@ tools/hyperlight-demo \
 `--benchmark-concurrency` controls concurrent `hey` requests.
 `--benchmark-vms` bounds concurrent request VMs for either mode.
 `--benchmark-pool-vms` controls the initial ready inventory for the prewarmed
-mode, must be at least 2, and is ignored by the on-demand server. The same
+mode, must be at least 2, and is ignored by the `disposable` path. The same
 settings can be supplied through `HYPERLIGHT_BENCHMARK_REQUESTS`,
 `HYPERLIGHT_BENCHMARK_CONCURRENCY`, `HYPERLIGHT_BENCHMARK_VMS`, and
 `HYPERLIGHT_BENCHMARK_POOL_VMS`.
@@ -396,33 +392,28 @@ comparison. Raw results, including `lscpu.txt` and the complete `hey` report,
 are saved under `demo-output/benchmark-on-demand/` and
 `demo-output/benchmark-prewarmed/`.
 
-## Resident, disposable, and prewarmed-disposable VMs
+## VM mode execution and scale
 
-These terms describe three distinct VM lifecycles available today; none of
-the existing disposable behavior described above changes:
+VM mode is the single public selector. Runtime restore and pool names are
+internal implementation details and are not alternate demo terminology.
 
-- **Disposable** (`benchmark-on-demand`, and every demo above except those
-  listed below): one VM per request. A fresh VM is restored for each
-  request or event and destroyed immediately afterward. No guest-visible
-  state can ever carry over between requests.
-- **Prewarmed disposable** (`benchmark-prewarmed`): still one VM per
-  request — a request's VM is still destroyed after it completes — but an
-  adaptive pool of already-restored VMs is kept ready ahead of demand, so a
-  request need not wait for a fresh restore. This is purely a latency
-  optimization; it does not let guest state persist across requests.
-- **Resident** (`resident`, `multi-app`, `orchestrator-contract`, via
-  `hluk workerd-host`): a bounded pool of VMs that each serve many
-  requests — not one — before being explicitly recycled, either because
-  they cross a configured `max_requests_per_vm`/`max_lifetime_secs` limit
-  or because they error. Guest-visible state (anything the Worker script
-  itself keeps in memory between requests) persists across requests on the
-  same resident VM until it is recycled. `connection_affinity: sticky`
-  additionally pins one keep-alive HTTP connection to the same resident VM
-  for its whole lifetime. See
-  [`examples/workerd-host/README.md`](../examples/workerd-host/README.md)
-  for the full configuration schema and orchestrator contract.
+| VM mode | VMs or isolates per invocation | Reuse | Guest state | Scale-out model | Warm inventory |
+|---|---:|---|---|---|---|
+| `disposable` | One new VM/isolate | None after completion | Starts fresh and is destroyed after the invocation | Add pools until the configured active concurrency limit; each pool creates VMs on demand | 0 |
+| `prewarmed` | One ready VM/isolate assigned, then retired | None after completion | Starts from the initialized template; changes do not survive assignment | Add ready pool owners; replenishment restores replacements within bounded restore concurrency | Configured ready inventory; functional demos use 2 ready VMs with a floor of 1 |
+| `resident` | One invocation on a retained owner VM/isolate | Retained until error or policy retirement | In-memory guest state can survive later invocations on the same VM | Add bounded resident capacity; overflow queues up to queue capacity | 0 separately; live resident capacity is the reuse inventory (functional demos use 1) |
 
-## Validate the three execution modes
+The capability proof uses the same selected VM mode for scheduled, queue,
+Node, KV, Cache, SQL, and Durable Object invocations. HTTP functional demos
+route through the corresponding request or resident pool. Every presenter entry executes its Worker/application behavior inside
+Workerd-on-Hyperlight. Low-level WASI and network-broker checks remain tests
+and are not included in the presenter menu.
+
+The mode is immutable for one run. Switch modes by stopping admission,
+draining admitted work, and starting the next process/configuration; there is
+no hot migration of guest heaps.
+
+## Validate the three VM modes
 
 Use this checklist on `workerd-on-hyperlight` after
 `tools/setup-workerd-demo.sh` completes.
@@ -440,11 +431,11 @@ and that both packaged runtime artifacts are present from the same build.
 
 ### 2) Validate each mode end-to-end with the presenter
 
-| Mode | Demo command | What must be true |
+| VM mode | Demo command | What must be true |
 |---|---|---|
-| Disposable | `tools/hyperlight-demo --demo benchmark-on-demand` | One VM per request, and the run reports clean request completion and cleanup |
-| Prewarmed disposable | `tools/hyperlight-demo --demo benchmark-prewarmed` | Still one VM per request, but with a ready pool and replacement activity evidence |
-| Resident | `tools/hyperlight-demo --demo resident` | The same VM serves multiple sequential requests until configured retirement |
+| `disposable` | `tools/hyperlight-demo --vm-mode disposable --demo sql` | Each routed invocation gets a fresh VM and the backing rows remain available |
+| `prewarmed` | `tools/hyperlight-demo --vm-mode prewarmed --demo sql` | Each routed invocation retires its assigned ready VM; replacement activity is bounded |
+| `resident` | `tools/hyperlight-demo --vm-mode resident --demo sql` | One retained VM serves the proof invocations and is retired at run shutdown |
 
 ### 3) Validate mode behavior with tests used by CI
 
@@ -461,8 +452,8 @@ cargo +1.99.0 test --test workerd_host_contract -- --nocapture
 `just guests` builds the `build-elfloader/workerd-executor-fixture` artifacts
 required by the resident/host integration tests.
 
-These runs provide explicit, scriptable evidence for disposable,
-prewarmed-disposable, and resident behavior, plus host routing/contract
+These runs provide explicit, scriptable evidence for `disposable`,
+`prewarmed`, and `resident` behavior, plus host routing/contract
 coverage for resident deployments.
 
 ## Resident-host throughput, routing, and drain under real load
@@ -724,7 +715,7 @@ request-execution VMs, and `--benchmark-pool-vms` (default: physical
 cores + 1, must be at least 2) sets the prewarmed ready inventory — both
 apply **only** to the legacy `benchmark-on-demand`/`benchmark-prewarmed`
 demos (`--benchmark-pool-vms` further only affects `benchmark-prewarmed`;
-it is ignored by the on-demand server). Neither flag is read anywhere by
+it is ignored by the `disposable` path). Neither flag is read anywhere by
 `benchmark-resident`, `benchmark-multi-app`, or
 `benchmark-orchestrator-contract` — passing them alongside those three
 demos has no effect, because resident-pool sizing for those benchmarks is

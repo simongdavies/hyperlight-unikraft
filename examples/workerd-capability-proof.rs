@@ -16,10 +16,11 @@ use hyperlight_unikraft::data::{
     SqlService, SqlStatement,
 };
 use hyperlight_unikraft::workerd::{
-    ExecutionProfile, FetchBroker, Header, ModuleType, PROTOCOL_VERSION, QueueMessage,
-    QueueMetadata, QueueRequest, RequestEnvelope, ScheduledRequest, StoragePolicy, TimerLimits,
-    WorkerBinding, WorkerBindingKind, WorkerBundle, WorkerCapabilityPolicy, WorkerModule,
-    WorkerVersionId, WorkerVersionSandbox,
+    ExecutionProfile, FetchBroker, Header, InvocationRequest, InvocationResponse, ModuleType,
+    PROTOCOL_VERSION, PrewarmPolicy, QueueMessage, QueueMetadata, QueueRequest, RequestEnvelope,
+    ResidentPolicy, ResidentPoolConfig, ResidentWorkerPool, ScheduledRequest, StoragePolicy,
+    TimerLimits, WorkerBinding, WorkerBindingKind, WorkerBundle, WorkerCapabilityPolicy,
+    WorkerModule, WorkerPoolRestoreMode, WorkerRequestPool, WorkerVersionId, WorkerVersionSandbox,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ const DEFAULT_ROOTFS: &str = "build-elfloader/workerd-executor/rootfs.img";
 const DEFAULT_EXECUTOR: &str = "build-elfloader/workerd-executor/executor";
 const DEFAULT_SCRATCH_MIB: usize = 344;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const PREWARMED_INVENTORY: usize = 2;
+const RESIDENT_CAPACITY: usize = 1;
 
 const DATA_WORKER: &str = include_str!("workerd-capability-workers/data-worker.js");
 const INGRESS_WORKER: &str = include_str!("workerd-capability-workers/ingress-worker.js");
@@ -41,12 +44,16 @@ const NODE_LEGACY: &str = include_str!("workerd-capability-workers/legacy.cjs");
 struct ProofEvidence {
     schema_version: u16,
     runtime: &'static str,
+    vm_mode: &'static str,
     worker_version: String,
     scheduled_input: Value,
     scheduled: Value,
+    scheduled_vm_profile: ExecutionProfile,
     queue_input: Value,
     queue: Value,
+    queue_vm_profile: ExecutionProfile,
     node: Value,
+    node_vm_profile: ExecutionProfile,
     policy: Value,
     kv: Value,
     cache: Value,
@@ -57,6 +64,100 @@ struct ProofEvidence {
 struct DurableProofService {
     service: DurableObjectService,
     context: DurableDeliveryContext,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VmMode {
+    Disposable,
+    Prewarmed,
+    Resident,
+}
+
+impl VmMode {
+    fn parse(value: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        match value {
+            "disposable" => Ok(Self::Disposable),
+            "prewarmed" => Ok(Self::Prewarmed),
+            "resident" => Ok(Self::Resident),
+            _ => Err(format!(
+                "invalid VM mode {value:?}; expected disposable, prewarmed, or resident"
+            )
+            .into()),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disposable => "disposable",
+            Self::Prewarmed => "prewarmed",
+            Self::Resident => "resident",
+        }
+    }
+}
+
+enum InvocationRouter {
+    Disposable(WorkerRequestPool),
+    Prewarmed(WorkerRequestPool),
+    Resident(ResidentWorkerPool),
+}
+
+impl InvocationRouter {
+    fn new(worker: WorkerVersionSandbox, mode: VmMode) -> Result<Self, Box<dyn std::error::Error>> {
+        match mode {
+            VmMode::Disposable => Ok(Self::Disposable(WorkerRequestPool::new(worker, 1, 8)?)),
+            VmMode::Prewarmed => Ok(Self::Prewarmed(WorkerRequestPool::with_restore_mode(
+                worker,
+                1,
+                8,
+                WorkerPoolRestoreMode::Prewarmed {
+                    sandboxes: PREWARMED_INVENTORY,
+                    max_concurrent_restores: 1,
+                    policy: PrewarmPolicy {
+                        warm_floor: 1,
+                        ready_low_watermark: 1,
+                        ready_high_watermark: PREWARMED_INVENTORY,
+                        max_replenish_batch: 1,
+                        diagnostic_no_refill_wave: None,
+                    },
+                },
+            )?)),
+            VmMode::Resident => Ok(Self::Resident(ResidentWorkerPool::new(
+                worker,
+                ResidentPoolConfig {
+                    capacity: RESIDENT_CAPACITY,
+                    queue_capacity: 8,
+                    policy: ResidentPolicy::default(),
+                },
+            )?)),
+        }
+    }
+
+    fn execute(
+        &self,
+        request: InvocationRequest,
+    ) -> Result<(InvocationResponse, ExecutionProfile), Box<dyn std::error::Error>> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let submitted = match self {
+            Self::Disposable(pool) | Self::Prewarmed(pool) => {
+                pool.try_submit_invocation(request, TIMEOUT, move |execution| {
+                    let _ = sender.send(execution);
+                })
+            }
+            Self::Resident(pool) => {
+                pool.try_submit_invocation(request, TIMEOUT, move |execution| {
+                    let _ = sender.send(execution);
+                })
+            }
+        };
+        if let Err(error) = submitted {
+            return Err(format!("failed to admit invocation: {error}").into());
+        }
+        let execution = receiver.recv()?;
+        if let Some(error) = execution.submit_error {
+            return Err(format!("invocation admission failed: {error}").into());
+        }
+        Ok((execution.result?, execution.profile))
+    }
 }
 
 impl DurableProofService {
@@ -119,25 +220,22 @@ fn request(id: &str, body: Value) -> Result<RequestEnvelope, Box<dyn std::error:
 }
 
 fn execute_profiled(
-    worker: &WorkerVersionSandbox,
-    version: &WorkerVersionId,
+    worker: &InvocationRouter,
     id: &str,
     binding: &str,
     operation: Value,
 ) -> Result<(Value, ExecutionProfile), Box<dyn std::error::Error>> {
-    let (response, profile) = worker.execute_profiled(
-        version,
-        request(
-            id,
-            json!({
-                "request_id": id,
-                "binding": binding,
-                "operation": operation,
-            }),
-        )?,
-        TIMEOUT,
-    );
-    let response = response?;
+    let (response, profile) = worker.execute(InvocationRequest::Fetch(request(
+        id,
+        json!({
+            "request_id": id,
+            "binding": binding,
+            "operation": operation,
+        }),
+    )?))?;
+    let InvocationResponse::Fetch(response) = response else {
+        return Err(format!("{id} returned a non-fetch response").into());
+    };
     if response.status != 200 {
         let body = STANDARD
             .decode(&response.body_base64)
@@ -281,6 +379,7 @@ fn run_sql_proof(
     executor: &PathBuf,
     scratch_mib: usize,
     state_dir: &Path,
+    mode: VmMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let kv_path = state_dir.join("kv.sqlite");
     let cache_path = state_dir.join("cache.sqlite");
@@ -295,9 +394,9 @@ fn run_sql_proof(
         &sql_path,
         &durable_path,
     )?;
+    let worker = InvocationRouter::new(worker, mode)?;
     let (batch, batch_profile) = execute_profiled(
         &worker,
-        &version,
         "sql-batch",
         "database",
         sql_batch_operation(vec![
@@ -313,7 +412,6 @@ fn run_sql_proof(
     )?;
     let (query, query_profile) = execute_profiled(
         &worker,
-        &version,
         "sql-query",
         "database",
         sql_batch_operation(vec![SqlStatement {
@@ -326,6 +424,7 @@ fn run_sql_proof(
         serde_json::to_string_pretty(&json!({
             "schema_version":1,
             "runtime":"workerd-on-hyperlight",
+            "vm_mode":mode.as_str(),
             "worker_version":version.as_str(),
             "sql":{
                 "backing_file":std::fs::canonicalize(&sql_path)?,
@@ -358,15 +457,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| "demo-output/capability-state".into()),
     );
     let scope = args.next().unwrap_or_else(|| "all".into());
+    let mode = VmMode::parse(&args.next().unwrap_or_else(|| "disposable".into()))?;
     if args.next().is_some() {
         return Err(
-            "usage: workerd-capability-proof [ROOTFS] [EXECUTOR] [SCRATCH_MIB] [STATE_DIR] [all|sql]"
+            "usage: workerd-capability-proof [ROOTFS] [EXECUTOR] [SCRATCH_MIB] [STATE_DIR] [all|sql] [disposable|prewarmed|resident]"
                 .into(),
         );
     }
     std::fs::create_dir_all(&state_dir)?;
     if scope == "sql" {
-        return run_sql_proof(&rootfs, &executor, scratch_mib, &state_dir);
+        return run_sql_proof(&rootfs, &executor, scratch_mib, &state_dir, mode);
     }
     if scope != "all" {
         return Err(format!("unsupported proof scope: {scope}").into());
@@ -382,7 +482,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "worker.js",
         INGRESS_WORKER,
     )?;
-    let ingress_version = ingress_bundle.worker_version.clone();
     let ingress = WorkerVersionSandbox::initialize(
         ingress_bundle,
         &rootfs,
@@ -390,14 +489,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scratch_mib,
         Duration::from_secs(90),
     )?;
+    let ingress = InvocationRouter::new(ingress, mode)?;
     let scheduled_input = ScheduledRequest {
         protocol_version: PROTOCOL_VERSION,
         request_id: "scheduled-proof".into(),
         scheduled_time_unix_ms: 1_767_225_600_000,
         cron: "0 0 * * *".into(),
     };
-    let scheduled =
-        ingress.execute_scheduled(&ingress_version, scheduled_input.clone(), TIMEOUT)?;
+    let (scheduled, scheduled_profile) =
+        ingress.execute(InvocationRequest::Scheduled(scheduled_input.clone()))?;
+    let InvocationResponse::Scheduled(scheduled) = scheduled else {
+        return Err("scheduled invocation returned a non-scheduled response".into());
+    };
     let queue_input = QueueRequest {
         protocol_version: PROTOCOL_VERSION,
         request_id: "queue-proof".into(),
@@ -424,7 +527,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             oldest_message_timestamp_unix_ms: Some(1_767_225_600_000),
         },
     };
-    let queue = ingress.execute_queue(&ingress_version, queue_input.clone(), TIMEOUT)?;
+    let (queue, queue_profile) = ingress.execute(InvocationRequest::Queue(queue_input.clone()))?;
+    let InvocationResponse::Queue(queue) = queue else {
+        return Err("queue invocation returned a non-queue response".into());
+    };
 
     let node_bundle = WorkerBundle::from_json(
         WorkerBundle {
@@ -449,7 +555,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_canonical_json()?
         .as_bytes(),
     )?;
-    let node_version = node_bundle.worker_version.clone();
     let node_worker = WorkerVersionSandbox::initialize(
         node_bundle,
         &rootfs,
@@ -457,18 +562,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scratch_mib,
         Duration::from_secs(90),
     )?;
-    let node_response = node_worker.execute(
-        &node_version,
-        RequestEnvelope {
+    let node_worker = InvocationRouter::new(node_worker, mode)?;
+    let (node_response, node_profile) =
+        node_worker.execute(InvocationRequest::Fetch(RequestEnvelope {
             protocol_version: PROTOCOL_VERSION,
             request_id: "node-proof".into(),
             method: "GET".into(),
             url: "https://node.test/".into(),
             headers: Vec::new(),
             body_base64: String::new(),
-        },
-        TIMEOUT,
-    )?;
+        }))?;
+    let InvocationResponse::Fetch(node_response) = node_response else {
+        return Err("node invocation returned a non-fetch response".into());
+    };
     let node: Value = serde_json::from_slice(&STANDARD.decode(node_response.body_base64)?)?;
 
     let (data, data_version, policy_runtime) = data_worker(
@@ -480,9 +586,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &sql_path,
         &durable_path,
     )?;
+    let data = InvocationRouter::new(data, mode)?;
     let (kv_put, kv_put_profile) = execute_profiled(
         &data,
-        &data_version,
         "kv-put",
         "settings",
         operation_value(KvOperation::Put {
@@ -492,7 +598,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (kv_get, kv_get_profile) = execute_profiled(
         &data,
-        &data_version,
         "kv-get",
         "settings",
         operation_value(KvOperation::Get {
@@ -501,7 +606,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (cache_put, cache_put_profile) = execute_profiled(
         &data,
-        &data_version,
         "cache-put",
         "assets",
         operation_value(CacheOperation::Put {
@@ -514,7 +618,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (cache_match, cache_match_profile) = execute_profiled(
         &data,
-        &data_version,
         "cache-match",
         "assets",
         operation_value(CacheOperation::Match {
@@ -523,7 +626,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (sql_batch, sql_batch_profile) = execute_profiled(
         &data,
-        &data_version,
         "sql-batch",
         "database",
         sql_batch_operation(vec![
@@ -539,7 +641,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (sql_query, sql_query_profile) = execute_profiled(
         &data,
-        &data_version,
         "sql-query",
         "database",
         sql_batch_operation(vec![SqlStatement {
@@ -549,7 +650,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (durable_put, durable_put_profile) = execute_profiled(
         &data,
-        &data_version,
         "do-put",
         "rooms",
         operation_value(DurableObjectOperation::StoragePut {
@@ -559,7 +659,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (durable_get, durable_get_profile) = execute_profiled(
         &data,
-        &data_version,
         "do-get",
         "rooms",
         operation_value(DurableObjectOperation::StorageGet {
@@ -584,12 +683,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let evidence = ProofEvidence {
         schema_version: 1,
         runtime: "workerd-on-hyperlight",
+        vm_mode: mode.as_str(),
         worker_version: data_version.as_str().into(),
         scheduled_input: serde_json::to_value(scheduled_input)?,
         scheduled: serde_json::to_value(scheduled)?,
+        scheduled_vm_profile: scheduled_profile,
         queue_input: serde_json::to_value(queue_input)?,
         queue: serde_json::to_value(queue)?,
+        queue_vm_profile: queue_profile,
         node,
+        node_vm_profile: node_profile,
         policy: json!({
             "trusted_identity":"capability-proof/snapshot-1/0",
             "identity_denied":identity_denied,
@@ -640,7 +743,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::logical_kv_get_request;
+    use super::{VmMode, logical_kv_get_request};
+
+    #[test]
+    fn vm_mode_parser_accepts_only_canonical_values() {
+        assert_eq!(VmMode::parse("disposable").unwrap(), VmMode::Disposable);
+        assert_eq!(VmMode::parse("prewarmed").unwrap(), VmMode::Prewarmed);
+        assert_eq!(VmMode::parse("resident").unwrap(), VmMode::Resident);
+        assert!(VmMode::parse("on-demand").is_err());
+    }
 
     #[test]
     fn policy_probe_uses_canonical_logical_wire_order() {

@@ -6,9 +6,9 @@
 
 use hyperlight_unikraft::workerd::{
     AppConfig, AppPoolConfig, AppRegistry, AppRegistryError, AppRoute, ConnectionAffinity,
-    DisposablePoolConfig, FetchBroker, HostConfig, PROTOCOL_VERSION, RequestEnvelope,
-    ResidentPoolConfigJson, StoragePolicy, TimerLimits, WorkerBundle, WorkerCapabilityPolicy,
-    WorkerCapabilityPolicyConfig, WorkerVersionId, WorkerVersionSandbox,
+    DisposablePoolConfig, FetchBroker, HostConfig, PROTOCOL_VERSION, PrewarmedPoolConfig,
+    RequestEnvelope, ResidentPoolConfigJson, StoragePolicy, TimerLimits, WorkerBundle,
+    WorkerCapabilityPolicy, WorkerCapabilityPolicyConfig, WorkerVersionId, WorkerVersionSandbox,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -79,6 +79,35 @@ fn disposable_app(app_id: &str, hostname: &str, bundle_path: PathBuf) -> AppConf
         instance_home: None,
         streaming: false,
     }
+}
+
+#[test]
+fn prewarmed_pool_config_has_one_canonical_wire_shape() {
+    let pool: AppPoolConfig = serde_json::from_value(serde_json::json!({
+        "kind": "prewarmed",
+        "max_concurrent_sandboxes": 2,
+        "queue_capacity": 8,
+        "prewarmed_sandboxes": 3,
+        "max_concurrent_restores": 1,
+        "warm_floor": 1,
+        "ready_low_watermark": 1,
+        "ready_high_watermark": 3,
+        "max_replenish_batch": 1
+    }))
+    .unwrap();
+    assert_eq!(
+        pool,
+        AppPoolConfig::Prewarmed(PrewarmedPoolConfig {
+            max_concurrent_sandboxes: 2,
+            queue_capacity: 8,
+            prewarmed_sandboxes: 3,
+            max_concurrent_restores: 1,
+            warm_floor: 1,
+            ready_low_watermark: 1,
+            ready_high_watermark: 3,
+            max_replenish_batch: 1,
+        })
+    );
 }
 
 #[test]

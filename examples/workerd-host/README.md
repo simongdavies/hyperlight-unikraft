@@ -87,12 +87,13 @@ hluk workerd-host --config apps.json --bind 127.0.0.1:8080
   **not** reduce the cost of creating the underlying Hyperlight/KVM VM
   itself, which is the dominant per-VM cost and is paid identically either
   way. See "Prewarmed snapshots" below for measured numbers.
-- `capability_policy`: reserved for future per-app capability tuning; today
-  only `{}` (deny-all fetch/storage, matching every other `hluk` Workerd
-  entry point) is supported.
-- `pool`: either
+- `capability_policy`: typed per-app fetch, storage, logical binding, network,
+  and timer policy. Omit or use `{}` for deny-all fetch/storage.
+- `pool` selects VM mode:
   `{"kind": "disposable", "max_concurrent_sandboxes": N, "queue_capacity": N}`
-  (unchanged disposable behavior — one VM per request), or
+  (one VM per invocation),
+  `{"kind": "prewarmed", "max_concurrent_sandboxes": N, "queue_capacity": N, "prewarmed_sandboxes": N, "max_concurrent_restores": N, "warm_floor": N, "ready_low_watermark": N, "ready_high_watermark": N, "max_replenish_batch": N}`
+  (one ready VM assigned per invocation and retired afterward), or
   `{"kind": "resident", "capacity": N, "queue_capacity": N, "max_requests_per_vm": N|null, "max_lifetime_secs": N|null}`
   (a bounded pool of resident VMs, each serving multiple requests until it
   hits `max_requests_per_vm`/`max_lifetime_secs` or errors, then is
@@ -102,8 +103,8 @@ hluk workerd-host --config apps.json --bind 127.0.0.1:8080
   only applies to a `resident` app and reserves one resident VM for an
   inbound keep-alive connection's whole lifetime, so repeated requests on
   that connection are guaranteed to observe the same VM's state. A
-  `disposable` app ignores `connection_affinity` (disposable VMs are never
-  reused across requests, by design).
+  `disposable` or `prewarmed` app ignores `connection_affinity` because its
+  VM is never reused after an invocation.
 
 ## Prewarmed snapshots (`hluk workerd-prewarm-snapshot`)
 
