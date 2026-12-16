@@ -50,7 +50,9 @@ The corresponding native Bazel flags are `--disk_cache` and
 `--repository_cache`; keep the populated cache root. Builder output bases
 remain namespaced by the exact Docker builder image ID, not shared blindly
 across mismatched toolchains/profiles. Docker builds run as the host UID/GID
-so they do not make shared native cache entries unwritable. Existing BuildKit
+so they do not make shared native cache entries unwritable. The executor
+builder also passes `USER` explicitly because the host UID may not have an
+account entry inside the container. Existing BuildKit
 layers are retained. A cache hit requires matching real action keys; changing
 FASTBUILD/Rust-I/O to the shipping `opt`/`strip=always`/C++-I/O profile changes
 many keys and is not evidence of a broken cache.

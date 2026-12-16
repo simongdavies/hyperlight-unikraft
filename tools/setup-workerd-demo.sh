@@ -402,8 +402,10 @@ if [[ -x "$executor_path" ]] &&
 else
     step "Building the Workerd executor"
     jobs="${WORKERD_BAZEL_JOBS:-$(nproc)}"
+    builder_user="$(id -un)" || fail "could not determine the username for the Workerd builder"
     docker run --rm \
         --user "$(id -u):$(id -g)" \
+        --env "USER=$builder_user" \
         --env HOME=/tmp/workerd-builder-home \
         --env "WORKERD_BAZEL_JOBS=$jobs" \
         --env "WORKERD_EXECUTOR_NAME=$EXECUTOR_NAME" \
