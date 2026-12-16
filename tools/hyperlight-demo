@@ -189,6 +189,7 @@ demos=(
     benchmark-on-demand
     benchmark-prewarmed
     benchmark-resident
+    benchmark-named-resident
     benchmark-multi-app
     benchmark-orchestrator-contract
 )
@@ -226,8 +227,8 @@ Options:
   --benchmark-concurrency N
                     Concurrent hey requests for every benchmark-* demo
                     (default: physical cores). For benchmark-resident,
-                    benchmark-multi-app, and benchmark-orchestrator-contract
-                    this is an aggregate across all --benchmark-apps apps and
+                    benchmark-multi-app, benchmark-named-resident, and
+                    benchmark-orchestrator-contract, this is an aggregate and
                     must not exceed --benchmark-load-requests
   --benchmark-vms N Concurrent request-execution VMs, benchmark-on-demand/
                     benchmark-prewarmed only; ignored by benchmark-resident/
@@ -240,14 +241,16 @@ Options:
   --benchmark-apps N
                     Independent/routed apps for benchmark-resident,
                     benchmark-multi-app, and benchmark-orchestrator-contract
+                    or named instances for benchmark-named-resident
                     (default: physical cores)
   --benchmark-load-requests N
-                    Aggregate requests for those same three benchmarks,
-                    distributed evenly across --benchmark-apps apps
+                    Aggregate requests for those benchmarks,
+                    distributed across the apps or named instances
                     (default: --benchmark-apps x 1000)
   --benchmark-hey-parallel N
                     Max concurrent hey client processes for benchmark-resident/
-                    benchmark-multi-app/benchmark-orchestrator-contract
+                    benchmark-multi-app/benchmark-named-resident/
+                    benchmark-orchestrator-contract
                     (default: --benchmark-apps -- every app's hey process
                     launches in a single synchronized wave, not split into
                     sequential wave_1-finishes-then-wave_2-starts batches).
@@ -315,7 +318,7 @@ demo_alias_vm_mode() {
     case "$1" in
         benchmark-on-demand) echo disposable ;;
         benchmark-prewarmed) echo prewarmed ;;
-        resident|benchmark-resident) echo resident ;;
+        resident|benchmark-resident|benchmark-named-resident) echo resident ;;
         *) return 1 ;;
     esac
 }
@@ -323,13 +326,13 @@ demo_alias_vm_mode() {
 vm_mode_description() {
     case "$1" in
         disposable)
-            echo "disposable: one VM or isolate per invocation; concurrency scales by adding active pools, with no warm inventory and no guest state reuse."
+            echo "disposable: restore one VM on demand per invocation, then discard it. No ready inventory or guest state reuse."
             ;;
         prewarmed)
-            echo "prewarmed: one ready VM or isolate is assigned per invocation and retired afterward; scale-out adds pool capacity and warm replacement inventory."
+            echo "prewarmed: assign one ready VM per invocation, then discard it. The pool replenishes with fresh VMs."
             ;;
         resident)
-            echo "resident: a bounded capacity of VM or isolate owners is retained between invocations until error or policy retirement; scale-out adds resident capacity."
+            echo "resident: reuse VMs across invocations, either through a shared pool or by named instance ID."
             ;;
         *) return 1 ;;
     esac
@@ -383,6 +386,7 @@ title() {
         benchmark-on-demand) echo "On-demand latency and throughput" ;;
         benchmark-prewarmed) echo "Prewarmed latency and throughput" ;;
         benchmark-resident) echo "Resident-host throughput across independent apps" ;;
+        benchmark-named-resident) echo "Named resident instance throughput" ;;
         benchmark-multi-app) echo "Multi-app routing throughput and fairness" ;;
         benchmark-orchestrator-contract) echo "Orchestrator contract under load and drain" ;;
         *) return 1 ;;
@@ -415,6 +419,7 @@ description() {
         benchmark-on-demand) echo "Measure requests when VMs are created or restored as they are needed." ;;
         benchmark-prewarmed) echo "Measure the same requests when ready VMs are available and replacements are prepared." ;;
         benchmark-resident) echo "Drive real $benchmark_load_driver load across $benchmark_apps independently running resident workerd-host processes, each on its own loopback port, and capture per-app and aggregate throughput." ;;
+        benchmark-named-resident) echo "Measure fenced HTTP throughput against $benchmark_apps named instances of one app, each with its own VM." ;;
         benchmark-multi-app) echo "Drive real hey load across $benchmark_apps apps routed by hostname through one workerd-host process, and capture per-app fairness and routing/queue counters in demo output files." ;;
         benchmark-orchestrator-contract) echo "Drive real hey load across $benchmark_apps apps, then send SIGTERM mid-flight and prove admitted requests drain while new traffic is not admitted." ;;
         *) return 1 ;;
@@ -447,6 +452,7 @@ action() {
         benchmark-on-demand) echo "Send $benchmark_requests requests, with up to $benchmark_concurrency requests and $benchmark_vms VMs running at once, while VMs are created as needed." ;;
         benchmark-prewarmed) echo "Send $benchmark_requests requests, with up to $benchmark_concurrency requests and $benchmark_vms VMs running at once, using a ready inventory of $benchmark_pool_vms VMs." ;;
         benchmark-resident) echo "Start $benchmark_apps independent resident apps on separate ports, then send $benchmark_load_requests total requests at $benchmark_concurrency aggregate concurrency, split evenly across apps." ;;
+        benchmark-named-resident) echo "Create the instances before timing, then send $benchmark_load_requests requests and verify the host's per-instance request counts." ;;
         benchmark-multi-app) echo "Start one workerd-host process with $benchmark_apps routed apps, then send $benchmark_load_requests total requests at $benchmark_concurrency aggregate concurrency against each app's hostname." ;;
         benchmark-orchestrator-contract) echo "Start one workerd-host process with $benchmark_apps apps, verify health/readiness/status under a reference load, then send the remaining in-flight share and SIGTERM together and measure the drain." ;;
         *) return 1 ;;
@@ -474,6 +480,7 @@ takeaway() {
         orchestrator-contract) echo "An external orchestrator can rely on deterministic health, readiness, status, and shutdown behavior." ;;
         benchmark-on-demand|benchmark-prewarmed) echo "The same local request run shows the difference between creating VMs when needed and keeping VMs ready." ;;
         benchmark-resident) echo "Real $benchmark_load_driver load, not just functional checks, backs the resident-host throughput claims." ;;
+        benchmark-named-resident) echo "Instance identity, not connection reuse or shared-pool scheduling, selects the VM." ;;
         benchmark-multi-app|benchmark-orchestrator-contract) echo "Real hey load, not just functional checks, backs the multi-app/orchestrator-contract claims." ;;
         *) return 1 ;;
     esac
@@ -570,6 +577,9 @@ result_lines() {
         benchmark-resident)
             echo "RESULT: All $benchmark_load_requests requests across $benchmark_apps independent resident apps succeeded."
             echo "RESULT: Per-app and aggregate throughput/latency and resident status/retirement counters were captured."
+            ;;
+        benchmark-named-resident)
+            echo "RESULT: All $benchmark_load_requests requests reached their assigned named instances."
             ;;
         benchmark-multi-app)
             echo "RESULT: All $benchmark_load_requests requests across $benchmark_apps routed apps succeeded, one process and port."
@@ -754,7 +764,7 @@ print_worker_code() {
             write_bundle_worker_code \
                 "$root/examples/workerd-bundles/fetch-policy-demo.json" "$artifact"
             ;;
-        benchmark-on-demand|benchmark-prewarmed|benchmark-resident|benchmark-multi-app)
+        benchmark-on-demand|benchmark-prewarmed|benchmark-resident|benchmark-named-resident|benchmark-multi-app)
             write_bundle_worker_code \
                 "$root/examples/workerd-bundles/workerd-pool-benchmark.json" "$artifact"
             ;;
@@ -1031,6 +1041,13 @@ print_demo_evidence() {
                     sed 's/^/  /' "$dir/hey.txt"
                 fi
             fi
+            ;;
+        benchmark-named-resident)
+            local dir="$output_dir/benchmark-named-resident"
+            evidence_row "Named instances" "$benchmark_apps (one VM each)"
+            evidence_row "Successful responses" "$(jq -r '.successful_responses' "$dir/summary.json")"
+            evidence_row "Load throughput" "$(jq -r 'if .requests_per_sec == null then "below timer resolution" else "\(.requests_per_sec) req/s" end' "$dir/summary.json")"
+            evidence_row "Per-instance evidence" "$dir/summary.json and $dir/instances.json"
             ;;
         benchmark-multi-app)
             local dir="$output_dir/benchmark-multi-app"
@@ -1878,7 +1895,7 @@ compute_benchmark_classes() {
     case "$mode" in
         one | describe)
             case "$selected" in
-                benchmark-resident | benchmark-multi-app | benchmark-orchestrator-contract)
+                benchmark-resident | benchmark-named-resident | benchmark-multi-app | benchmark-orchestrator-contract)
                     uses_benchmark_apps=true
                     ;;
                 benchmark-on-demand | benchmark-prewarmed)
@@ -1975,15 +1992,15 @@ self_test() {
             bash "$root/tools/hyperlight-demo" --describe sql 2>&1)"; then
             echo "FAIL WORKERD_VM_MODE selector was not accepted" >&2
             failures=$((failures + 1))
-        elif [[ "$output" != *"resident: a bounded capacity"* ]]; then
+        elif [[ "$output" != *"resident: reuse VMs"* ]]; then
             echo "FAIL WORKERD_VM_MODE selector was not rendered" >&2
             failures=$((failures + 1))
         fi
         preview="$(HYPERLIGHT_DEMO_OUTPUT="$temp_dir" WORKERD_VM_MODE=resident \
             bash "$root/tools/hyperlight-demo" \
             --vm-mode prewarmed --describe sql 2>&1)"
-        if [[ "$preview" != *"prewarmed: one ready VM"* ||
-            "$preview" == *"resident: a bounded capacity"* ]]; then
+        if [[ "$preview" != *"prewarmed: assign one ready VM"* ||
+            "$preview" == *"resident: reuse VMs"* ]]; then
             echo "FAIL --vm-mode did not take precedence over WORKERD_VM_MODE" >&2
             failures=$((failures + 1))
         fi
@@ -2466,9 +2483,10 @@ JSON
 #!/usr/bin/env bash
 # Self-test stub standing in for the real `hey` binary: sleeps for
 # HYPERLIGHT_DEMO_FAKE_HEY_SLEEP seconds (simulating real request-serving
-# time happening strictly after launch_hey_jobs's barrier release), then
-# prints just enough of a real hey report's shape that nothing downstream
-# chokes on a missing field, ignoring all of its own arguments.
+# time happening strictly after launch_hey_jobs's barrier release).
+if [[ -n "${HYPERLIGHT_DEMO_FAKE_HEY_ARGS:-}" ]]; then
+    printf '%s\n' "$@" >"$HYPERLIGHT_DEMO_FAKE_HEY_ARGS"
+fi
 sleep "${HYPERLIGHT_DEMO_FAKE_HEY_SLEEP:-0}"
 cat <<'REPORT'
 
@@ -2491,9 +2509,18 @@ FAKE_HEY
         local active_pre="" wall_pre="" outer_t0 outer_t1 outer_elapsed
         outer_t0="$(now_seconds)"
         PATH="$fake_bin:$PATH" HYPERLIGHT_DEMO_FAKE_HEY_SLEEP=0 \
+            HYPERLIGHT_DEMO_FAKE_HEY_ARGS="$work_dir/args.txt" \
             _LHJ_TEST_PRE_RELEASE_SLEEP=0.3 \
             launch_hey_jobs reqs concs urls hosts timeouts outfiles statuses \
-            "" active_pre wall_pre
+            "" active_pre wall_pre "x-hyperloom-generation: 1" \
+            "x-hyperloom-request-url: http://bench.resident.test/sync"
+        if ! diff -u <(printf '%s\n' -n 1 -c 1 -t 5 \
+            -H "x-hyperloom-generation: 1" \
+            -H "x-hyperloom-request-url: http://bench.resident.test/sync" \
+            "http://example.invalid/") "$work_dir/args.txt"; then
+            echo "FAIL launch_hey_jobs did not forward fenced HTTP headers" >&2
+            failures=$((failures + 1))
+        fi
         outer_t1="$(now_seconds)"
         outer_elapsed="$(seconds_between "$outer_t0" "$outer_t1")"
         if ! awk -v o="$outer_elapsed" 'BEGIN { exit !(o >= 0.25) }'; then
@@ -2756,7 +2783,7 @@ spawn_hey_paused() {
 
 # launch_hey_jobs REQS_ARR CONC_ARR URL_ARR HOST_ARR TIMEOUT_ARR OUTFILE_ARR
 #                 STATUS_ARRNAME [LOG_FILE] [ACTIVE_SECONDS_VARNAME]
-#                 [WALL_SECONDS_VARNAME]
+#                 [WALL_SECONDS_VARNAME] [COMMON_HEADERS...]
 #
 # Runs one `hey` invocation per index across the given parallel arrays, at
 # most $hey_max_parallel_jobs concurrently (bounding heavy client
@@ -2842,6 +2869,11 @@ launch_hey_jobs() {
     local -n _lhj_statuses="$7"
     local _lhj_logfile="${8:-}"
     local _lhj_active_var="${9:-}" _lhj_wall_var="${10:-}"
+    local -a common_headers=()
+    local header
+    for header in "${@:11}"; do
+        common_headers+=(-H "$header")
+    done
     local max_parallel="$hey_max_parallel_jobs"
     local n="${#_lhj_reqs[@]}"
     _lhj_statuses=()
@@ -2909,7 +2941,7 @@ launch_hey_jobs() {
                 "hey app #$j queued (paused): hey -n ${_lhj_reqs[j]} -c ${_lhj_concs[j]} -t ${_lhj_timeouts[j]} ${_lhj_hosts[j]:+-host ${_lhj_hosts[j]}} ${_lhj_urls[j]} ramp_offset=${release_sleep}s"
             spawn_hey_paused "${_lhj_outfiles[j]}" "$gate_file" "$release_sleep" \
                 -n "${_lhj_reqs[j]}" -c "${_lhj_concs[j]}" -t "${_lhj_timeouts[j]}" \
-                "${host_args[@]}" "${_lhj_urls[j]}"
+                "${host_args[@]}" "${common_headers[@]}" "${_lhj_urls[j]}"
             batch_pids+=("$!")
             batch_indexes+=("$j")
             if (((j - i + 1) % progress_step == 0 || j + 1 >= batch_end)); then
@@ -4589,6 +4621,74 @@ run_benchmark_resident() {
     echo "All $benchmark_load_requests requests across $benchmark_apps independent resident apps succeeded; see $dir/summary.json, $dir/hey.txt, and $run_log"
 }
 
+run_benchmark_named_resident() {
+    local dir="$output_dir/benchmark-named-resident"
+    local bind="127.0.0.1:8186" admin="127.0.0.1:8187"
+    local app="named-bench" host="bench.resident.test"
+    local bundle="$root/examples/workerd-bundles/workerd-pool-benchmark.json"
+    local revision pool config
+    local -a reqs concs urls hosts timeouts outfiles statuses summaries
+    local i remainder load_wall
+    mkdir -p "$dir"
+    revision="$(jq -er '.worker_version' "$bundle")"
+    allocate_evenly "$benchmark_concurrency" "$benchmark_apps" concs
+    allocate_requests_hey_achievable "$benchmark_load_requests" "$benchmark_apps" concs reqs remainder
+    if ((remainder != 0)); then
+        echo "hey cannot deliver exactly $benchmark_load_requests requests at this concurrency; adjust the load or concurrency" >&2
+        return 1
+    fi
+    pool="$(jq -n --argjson count "$benchmark_apps" --argjson queue "$benchmark_concurrency" \
+        '{kind:"resident", capacity:$count, queue_capacity:$queue}')"
+    config="$(app_config "$app" "$host" "$bundle" "$pool" | jq \
+        '. + {instance_home:{checkpoint_policy:"local", max_checkpoint_bytes:134217728, checkpoint_timeout_secs:5}} | [.]')"
+    write_host_config "$dir/config.json" "$config"
+    start_workerd_host_nowait "$dir/server.log" "$dir/config.json" "$bind" --admin-bind "$admin"
+    wait_for_workerd_host_ready "$dir/server.log" "$admin"
+
+    for ((i = 0; i < benchmark_apps; i++)); do
+        local id="instance-$i" request
+        request="$(jq -n --arg id "create-$id" --arg app "$app" --arg revision "$revision" \
+            '{protocol_version:1,request_id:$id,app_id:$app,revision:$revision,expected_generation:0,checkpoint_policy:"local"}')"
+        curl --silent --show-error --fail-with-body --max-time 60 \
+            -H 'Content-Type: application/json' --data-binary "$request" \
+            "http://$admin/v1/instances/$id/create" >"$dir/$id-created.json"
+        urls[i]="$(jq -er --arg url "http://$bind/v1/instances/$id/http" \
+            'select(.state == "active" and .generation == 1 and .http_endpoint == $url) | .http_endpoint' \
+            "$dir/$id-created.json")"
+        hosts[i]="$host"
+        timeouts[i]=30
+        outfiles[i]="$dir/$id-hey.txt"
+        phase_message "created $id"
+    done
+
+    launch_hey_jobs reqs concs urls hosts timeouts outfiles statuses "$dir/load.log" "" load_wall \
+        "x-hyperloom-app: $app" "x-hyperloom-revision: $revision" \
+        "x-hyperloom-generation: 1" "x-hyperloom-request-url: http://$host/sync"
+    curl --silent --show-error --fail --max-time 30 --get \
+        --data-urlencode "app_id=$app" --data-urlencode "revision=$revision" \
+        "http://$admin/v1/instances" >"$dir/instances.json"
+    for ((i = 0; i < benchmark_apps; i++)); do
+        local id="instance-$i" report="$dir/instance-$i-summary.json"
+        build_app_summary "$id" "${reqs[i]}" "${concs[i]}" "${outfiles[i]}" >"$report"
+        if ((statuses[i] != 0)) ||
+            ! jq -e '.successful_responses == .requests' "$report" >/dev/null ||
+            ! jq -e --arg id "$id" --argjson count "${reqs[i]}" \
+                'any(.instances[]; .identity.instance_id == $id and .identity.generation == 1
+                    and .live_vms == 1 and .requests_served == $count)' "$dir/instances.json" >/dev/null; then
+            echo "$id did not serve its assigned requests; see ${outfiles[i]} and $dir/instances.json" >&2
+            return 1
+        fi
+        summaries+=("$report")
+    done
+    jq -s --argjson seconds "$load_wall" \
+        '{instances: map(.instance_id = .app_id | del(.app_id)),
+          successful_responses: (map(.successful_responses) | add),
+          load_wall_seconds: $seconds,
+          requests_per_sec: (if $seconds > 0 then (map(.successful_responses) | add) / $seconds else null end)}' \
+        "${summaries[@]}" >"$dir/summary.json"
+    cat "$dir/summary.json"
+}
+
 run_benchmark_multi_app() {
     local dir="$output_dir/benchmark-multi-app"
     mkdir -p "$dir"
@@ -5156,6 +5256,7 @@ run_demo_command() {
         benchmark-on-demand) run_benchmark on-demand ;;
         benchmark-prewarmed) run_benchmark prewarmed ;;
         benchmark-resident) run_benchmark_resident ;;
+        benchmark-named-resident) run_benchmark_named_resident ;;
         benchmark-multi-app) run_benchmark_multi_app ;;
         benchmark-orchestrator-contract) run_benchmark_orchestrator_contract ;;
         *) return 2 ;;

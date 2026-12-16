@@ -212,6 +212,7 @@ failing stage, artifact location, and final 30 log lines.
 | `benchmark-on-demand` | Create VMs as requests arrive | Sends the configured load through a bounded number of concurrent request VMs and confirms every request succeeds and cleanup finishes |
 | `benchmark-prewarmed` | Reuse a pool of ready VMs | Sends the same configured load and shows how many ready VMs remain and whether replacements are being prepared |
 | `benchmark-resident` | Resident-host throughput across independent apps | Real `hey` load against several independently running resident `workerd-host` processes, each on its own loopback port, with per-app and aggregate throughput |
+| `benchmark-named-resident` | Fenced HTTP throughput across named resident instances | One host and one app, one VM per instance ID, with each instance's request count checked against the load sent to it |
 | `benchmark-multi-app` | Multi-app routing throughput and fairness | Real `hey` load against several hostname-routed apps behind one `workerd-host` process, with per-app and aggregate throughput plus routing/queue counters |
 | `benchmark-orchestrator-contract` | Orchestrator contract under load and drain | Real `hey` load against several apps, then `SIGTERM` mid-flight proves readiness goes false, new traffic is not admitted, admitted requests still drain, and exit happens within the configured drain timeout |
 
@@ -392,14 +393,13 @@ are saved under `demo-output/benchmark-on-demand/` and
 
 ## VM mode execution and scale
 
-VM mode is the single public selector. Runtime restore and pool names are
-internal implementation details and are not alternate demo terminology.
-
-| VM mode | VMs or isolates per invocation | Reuse | Guest state | Scale-out model | Warm inventory |
-|---|---:|---|---|---|---|
-| `disposable` | One new VM/isolate | None after completion | Starts fresh and is destroyed after the invocation | Add pools until the configured active concurrency limit; each pool creates VMs on demand | 0 |
-| `prewarmed` | One ready VM/isolate assigned, then retired | None after completion | Starts from the initialized template; changes do not survive assignment | Add ready pool owners; replenishment restores replacements within bounded restore concurrency | Configured ready inventory; functional demos use 2 ready VMs with a floor of 1 |
-| `resident` | One invocation on a retained owner VM/isolate | Retained until error or policy retirement | In-memory guest state can survive later invocations on the same VM | Add bounded resident capacity; overflow queues up to queue capacity | 0 separately; live resident capacity is the reuse inventory (functional demos use 1) |
+See [Execution modes](workerd-runtime/execution-modes.md#compare-the-three-modes)
+for how host processes, VMs, V8 isolates, and invocations relate in
+`disposable`, `prewarmed`, and `resident` modes, including
+[pooled versus named resident placement](workerd-runtime/execution-modes.md#resident-placement-pooled-or-named).
+In the functional demos,
+`prewarmed` targets 2 ready VMs with a floor of 1, and `resident` uses a
+capacity of 1 with no separate ready pool.
 
 The capability proof uses the same selected VM mode for scheduled, queue,
 Node, KV, Cache, SQL, and Durable Object invocations. HTTP functional demos
@@ -455,6 +455,33 @@ These runs provide explicit, scriptable evidence for `disposable`,
 coverage for resident deployments.
 
 ## Resident-host throughput, routing, and drain under real load
+
+### Named resident instance throughput
+
+Use the named-instance benchmark to measure pinned routing without changing
+what the existing pooled benchmarks measure:
+
+```bash
+tools/hyperlight-demo --demo benchmark-named-resident \
+  --benchmark-apps 2 --benchmark-concurrency 2 --benchmark-load-requests 1000
+```
+
+Here `--benchmark-apps` counts **instances of one app**, not apps. The demo
+creates local, non-durable instances before timing, then sends `hey` load
+directly to each fenced HTTP endpoint. The URL and trusted headers identify
+the instance, app, revision, and current generation; the demo does not route
+by session cookie or rely on TCP keep-alive. Each named instance handles its
+own requests on its own VM. The demo fails if any target's successful HTTP
+responses or host-side request count differ from its assigned load.
+
+The output contains per-instance `hey` reports, `instances.json` with the
+host's counters, and `summary.json` with per-instance results and aggregate
+throughput over the load phase. Creation is excluded, and buffered fenced
+HTTP closes connections after each response, so this is not a keep-alive
+pool throughput comparison. Use request totals compatible with `hey`'s
+per-target concurrency (the example above sends 500 requests per instance).
+
+### Pooled benchmarks
 
 `benchmark-resident`, `benchmark-multi-app`, and `benchmark-orchestrator-contract`
 drive real `hey` load against the resident `workerd-host` process instead of
