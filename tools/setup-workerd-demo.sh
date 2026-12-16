@@ -4,7 +4,8 @@
 set -euo pipefail
 
 HYPERLIGHT_COMMIT=a2ad7ab464bbd46b49798452281b848e47f3cea5
-WORKERD_COMMIT=c13c119d07047350ddba6596eff3a6c072a10a32
+WORKERD_BRANCH=workerd-on-hyperlight
+WORKERD_COMMIT=0e2bab2cf0a40fdc5dbc2f73d0526e560e1c3877
 RUST_VERSION=1.99.0
 JUST_VERSION=1.58.0
 BAZELISK_VERSION=1.28.1
@@ -284,13 +285,13 @@ trap cleanup EXIT
 step "Checking out the Workerd fork revision"
 if [[ ! -d "$workerd_dir/.git" ]]; then
     git clone \
-        --branch feature/hyperloom-executor \
+        --branch "$WORKERD_BRANCH" \
         --single-branch \
         https://github.com/simongdavies/workerd.git \
         "$workerd_dir"
 fi
 git -C "$workerd_dir" fetch origin \
-    refs/heads/feature/hyperloom-executor
+    "refs/heads/$WORKERD_BRANCH"
 git -C "$workerd_dir" checkout --detach "$WORKERD_COMMIT"
 git -C "$workerd_dir" submodule update --init --recursive
 [[ "$(git -C "$workerd_dir" rev-parse HEAD)" == "$WORKERD_COMMIT" ]] ||
@@ -444,7 +445,6 @@ else
                 build "//src/workerd/server:$WORKERD_EXECUTOR_NAME" \
                 --config=opt \
                 --strip=always \
-                --//:io_backend=cxx \
                 --jobs="$WORKERD_BAZEL_JOBS" \
                 --disk_cache=/cache/shared \
                 --repository_cache=/cache/repository \

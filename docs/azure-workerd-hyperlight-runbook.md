@@ -77,9 +77,10 @@ script preserves that working installation, installs only the missing
 non-engine host dependencies, and still fails with a Docker or Buildx error
 when the required capability is unavailable.
 
-The setup script builds on the same Debian Trixie base used by Workerd's
-release container. It creates a matching libc++ 22 shared runtime from the
-packaged static archive for Bazel host tools, then verifies the
+The setup script builds the pinned revision from the Workerd fork's
+`workerd-on-hyperlight` branch on the same Debian Trixie base used by
+Workerd's release container. It creates a matching libc++ 22 shared runtime
+from the packaged static archive for Bazel host tools, then verifies the
 `std::__1::__hash_memory` link before starting the expensive Workerd build.
 On a fresh machine, `--install-deps` also installs Rustup when `rustup` or
 `cargo` is missing, then installs the pinned Rust toolchain and development

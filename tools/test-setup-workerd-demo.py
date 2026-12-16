@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 EXECUTOR = "workerd-sandbox-executor"
 IMAGE = "workerd-hyperlight-builder"
-COMMIT = "c13c119d07047350ddba6596eff3a6c072a10a32"
+COMMIT = "0e2bab2cf0a40fdc5dbc2f73d0526e560e1c3877"
 
 
 def stub():
@@ -91,6 +91,7 @@ def stub():
             raise AssertionError(args)
     elif command == "bazel":
         assert "//src/workerd/server:" + EXECUTOR in args, args
+        assert not any(arg.startswith("--//:io_backend") for arg in args), args
         output = root / "workerd/bazel-bin/src/workerd/server" / EXECUTOR
         if os.environ.get("SETUP_MISSING_EXECUTOR"):
             return 0
@@ -213,6 +214,12 @@ class SetupTests(unittest.TestCase):
     def test_build_install_package_and_reuse_exact_paths(self):
         result = self.run_setup()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        workerd_git = ["git", "-C", str(self.root / "workerd")]
+        trace = self.trace()
+        self.assertIn(workerd_git + [
+            "fetch", "origin", "refs/heads/workerd-on-hyperlight",
+        ], trace)
+        self.assertIn(workerd_git + ["checkout", "--detach", COMMIT], trace)
         expected = self.root / "build-elfloader/workerd-executor/executor"
         self.assertIn(f"Packaged executor:\n  {expected}\n", result.stdout)
         self.assertEqual(
