@@ -44,10 +44,19 @@ def stub():
             raise AssertionError(args)
     elif command == "docker":
         if args == ["info"]:
+            if (os.environ.get("SETUP_DOCKER_AFTER_INSTALL") and
+                    not (root / "docker-installed").exists()):
+                print("Cannot connect to the Docker daemon", file=sys.stderr)
+                return 1
             error = os.environ.get("SETUP_DOCKER_ERROR")
             if error:
                 print(error, file=sys.stderr)
                 return 1
+        elif args == ["buildx", "version"]:
+            if (os.environ.get("SETUP_MISSING_BUILDX") and
+                    not (root / "buildx-installed").exists()):
+                return 1
+            print("github.com/docker/buildx v0.fixture")
         elif args[:2] == ["context", "inspect"]:
             print("unix:///var/run/docker.sock")
         elif args[0] == "build":
@@ -99,7 +108,25 @@ def stub():
             output.write_text("#!/bin/sh\nexit 0\n")
             output.chmod(0o755)
     elif command == "dpkg-query":
+        if len(args) == 3 and args[:2] == ["-W", "-f=${Status}"]:
+            if args[2] in os.environ.get("SETUP_INSTALLED_PACKAGES", "").split():
+                print("install ok installed")
+                return 0
+            return 1
         print("libc++-22-dev fixture")
+    elif command == "apt-cache":
+        assert args[0] == "show", args
+        return int(args[1] in os.environ.get(
+            "SETUP_UNAVAILABLE_APT_PACKAGES", "",
+        ).split())
+    elif command == "sudo":
+        assert args[:2] == ["apt-get", "update"] or args[:3] == [
+            "apt-get", "install", "-y",
+        ], args
+        if "docker-buildx-plugin" in args or "docker-buildx" in args:
+            (root / "buildx-installed").touch()
+        if "docker.io" in args:
+            (root / "docker-installed").touch()
     elif command == "bash":
         assert args[0] == "examples/workerd-executor/build-rootfs.sh", args
         source = Path(args[1])
@@ -152,7 +179,7 @@ class SetupTests(unittest.TestCase):
             "id", "git", "docker", "bazel", "clang++", "dpkg-query",
             "bash", "file", "readelf", "wasm-tools", "node", "rustup",
             "cargo", "just", "llvm-strip", "hey", "vegeta", "go",
-            "curl", "sqlite3", "patch",
+            "curl", "sqlite3", "patch", "sudo", "apt-get", "apt-cache",
         ):
             (self.bin / command).symlink_to(Path(__file__).resolve())
         # Hardware is outside this test: only its three builtin checks are stubbed.
@@ -173,11 +200,11 @@ class SetupTests(unittest.TestCase):
         for name in ("DOCKER_HOST", "DOCKER_CONTEXT"):
             self.env.pop(name, None)
 
-    def run_setup(self, **variables):
+    def run_setup(self, *args, **variables):
         return subprocess.run(
-            ["/bin/bash", str(self.root / "tools/setup-workerd-demo.sh")],
+            ["/bin/bash", str(self.root / "tools/setup-workerd-demo.sh"), *args],
             cwd=self.root, env={**self.env, **variables}, text=True,
-            capture_output=True, timeout=20, check=False,
+            capture_output=True, timeout=60, check=False,
         )
 
     def trace(self):
@@ -207,6 +234,74 @@ class SetupTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(["id", "-nG"], self.trace())
+
+    def test_install_deps_preserves_working_docker_ce(self):
+        result = self.run_setup(
+            "--install-deps",
+            SETUP_INSTALLED_PACKAGES=(
+                "containerd.io docker-ce docker-ce-cli docker-buildx-plugin "
+                "docker-compose-plugin"
+            ),
+            SETUP_UNAVAILABLE_APT_PACKAGES="docker.io docker-buildx",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        installs = [
+            record[2:] for record in self.trace()
+            if record[:3] == ["sudo", "apt-get", "install"]
+        ]
+        self.assertTrue(installs)
+        installed = set(installs[0][1:])
+        self.assertTrue(installed.isdisjoint({
+            "containerd", "docker.io", "docker-buildx",
+            "containerd.io", "docker-ce", "docker-ce-cli",
+            "docker-buildx-plugin", "docker-compose-plugin",
+        }))
+        self.assertNotIn("Ubuntu docker.io/containerd conflicts", result.stderr)
+
+    def test_install_deps_installs_only_required_buildx_plugin(self):
+        result = self.run_setup(
+            "--install-deps",
+            SETUP_INSTALLED_PACKAGES="containerd.io docker-ce docker-ce-cli",
+            SETUP_MISSING_BUILDX="1",
+            SETUP_UNAVAILABLE_APT_PACKAGES="docker.io docker-buildx",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        installs = [
+            record for record in self.trace()
+            if record[:3] == ["sudo", "apt-get", "install"]
+        ]
+        self.assertEqual(sum("docker-buildx-plugin" in call for call in installs), 1)
+        self.assertFalse(any("docker.io" in call for call in installs))
+        self.assertFalse(any("containerd" in call for call in installs))
+
+    def test_install_deps_installs_available_distro_docker_packages(self):
+        result = self.run_setup(
+            "--install-deps",
+            SETUP_DOCKER_AFTER_INSTALL="1",
+            SETUP_MISSING_BUILDX="1",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        installs = [
+            record for record in self.trace()
+            if record[:3] == ["sudo", "apt-get", "install"]
+        ]
+        self.assertEqual(len(installs), 1)
+        self.assertTrue({"containerd", "docker.io", "docker-buildx"}.issubset(
+            set(installs[0][4:]),
+        ))
+
+    def test_install_deps_reports_unusable_docker_after_package_install(self):
+        result = self.run_setup(
+            "--install-deps",
+            SETUP_DOCKER_ERROR="Cannot connect to the Docker daemon",
+            SETUP_UNAVAILABLE_APT_PACKAGES="docker.io docker-buildx",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "--install-deps did not produce a usable Docker installation",
+            result.stderr,
+        )
+        self.assertIn("Cannot connect to the Docker daemon", result.stderr)
 
     def test_missing_and_pending_session_membership_are_actionable(self):
         for account, expected in [

@@ -29,7 +29,8 @@ test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
 Your user must be able to use `/dev/kvm` and Docker. Run the setup script as
 that user, not with `sudo`; it invokes `sudo` only for apt. The script keeps
 Rustup and Cargo in writable user directories (normally `~/.rustup` and
-`~/.cargo`) and installs Ubuntu's `docker.io` and `containerd` packages.
+`~/.cargo`). Both Docker CE and a distro-provided Docker installation are
+supported.
 
 Reuse existing caches; do not clear or relocate active outputs. Native Cargo
 uses the shared `~/.cargo/{registry,git}` download caches while this project's
@@ -54,28 +55,25 @@ layers are retained. A cache hit requires matching real action keys; changing
 FASTBUILD/Rust-I/O to the shipping `opt`/`strip=always`/C++-I/O profile changes
 many keys and is not evidence of a broken cache.
 
-If Docker CE packages such as `containerd.io`, `docker-ce`, or
-`docker-ce-cli` are already installed, remove them before using
-`--install-deps`; they conflict with Ubuntu's `containerd` package:
+When `--install-deps` finds a working Docker command, it leaves the installed
+engine in place and does not install conflicting Docker engine packages. If no
+Docker engine is usable, the script installs the distro `docker.io` and
+`containerd` packages where those packages are available. Do not mix Docker
+CE's engine packages with Ubuntu's `docker.io`/`containerd` packages.
 
-```bash
-sudo apt-get remove containerd.io docker-ce docker-ce-cli
-```
-
-The setup script detects this conflict before apt changes anything and reports
-the installed packages to remove.
-
-Docker may warn that its legacy builder is deprecated. That warning is
-harmless for this setup run. On Ubuntu releases that provide the distro
-package, the setup script installs it automatically; it can also be installed
-directly:
+Docker Buildx is required. For Docker CE, provide the `docker-buildx-plugin`;
+for distro Docker, provide Ubuntu's `docker-buildx` package where available:
 
 ```bash
 sudo apt-get install -y docker-buildx
 ```
 
-Do not install Docker CE's `docker-buildx-plugin`; keep the Docker packages
-on Ubuntu's `docker.io`/`containerd` path.
+The script installs a missing matching Buildx package when apt provides it.
+Ubuntu 26.04 Resolute does not provide `docker.io` or `docker-buildx`; install
+and configure Docker CE before running `--install-deps` on that release. The
+script preserves that working installation, installs only the missing
+non-engine host dependencies, and still fails with a Docker or Buildx error
+when the required capability is unavailable.
 
 The setup script builds on the same Debian Trixie base used by Workerd's
 release container. It creates a matching libc++ 22 shared runtime from the

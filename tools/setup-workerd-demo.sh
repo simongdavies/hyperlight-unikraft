@@ -158,6 +158,15 @@ installed_docker_ce_packages() {
     done
 }
 
+package_installed() {
+    dpkg-query -W -f='${Status}' "$1" 2>/dev/null |
+        grep -q '^install ok installed$'
+}
+
+package_available() {
+    apt-cache show "$1" >/dev/null 2>&1
+}
+
 # Defines ensure_pinned_go (and its helpers/tables); requires step, fail,
 # and cache_root, all already defined/set above. Also reads
 # GO_TOOLCHAIN_VERSION (set above) and assigns pinned_go for callers below.
@@ -181,28 +190,55 @@ if "$install_deps"; then
         fail "apt-cache is required with --install-deps"
     command -v dpkg-query >/dev/null ||
         fail "dpkg-query is required with --install-deps"
+
     mapfile -t docker_ce_packages < <(installed_docker_ce_packages)
-    if ((${#docker_ce_packages[@]})); then
-        printf 'error: Ubuntu docker.io/containerd conflicts with installed Docker CE packages: %s\n' \
-            "${docker_ce_packages[*]}" >&2
-        printf 'Remove them with the appropriate apt command, then rerun this script.\n' >&2
-        printf 'For example: sudo apt-get remove %s\n' \
-            "${docker_ce_packages[*]}" >&2
-        exit 1
+    host_packages=()
+    docker_is_usable=false
+    if command -v docker >/dev/null &&
+        docker info >/dev/null 2>&1; then
+        docker_is_usable=true
     fi
-    step "Installing host packages"
-    sudo apt-get update
-    host_packages=(
-        binutils build-essential ca-certificates containerd cpio curl \
-        docker.io file git golang-go jq patch pkg-config python3 \
-        rsync sqlite3 unzip
-    )
-    if apt-cache show docker-buildx >/dev/null 2>&1; then
-        host_packages+=(docker-buildx)
+
+    for package in \
+        binutils build-essential ca-certificates cpio curl file git golang-go \
+        jq patch pkg-config python3 rsync sqlite3 unzip; do
+        if ! package_installed "$package"; then
+            host_packages+=("$package")
+        fi
+    done
+
+    if ! "$docker_is_usable" && ((${#docker_ce_packages[@]} == 0)); then
+        for package in containerd docker.io; do
+            if ! package_installed "$package" && package_available "$package"; then
+                host_packages+=("$package")
+            fi
+        done
+    fi
+
+    if ! command -v docker >/dev/null ||
+        ! docker buildx version >/dev/null 2>&1; then
+        if ((${#docker_ce_packages[@]})); then
+            buildx_package=docker-buildx-plugin
+        else
+            buildx_package=docker-buildx
+        fi
+        if ! package_installed "$buildx_package"; then
+            if package_available "$buildx_package"; then
+                host_packages+=("$buildx_package")
+            else
+                printf 'warning: package %s is unavailable; Docker Buildx must be provided separately\n' \
+                    "$buildx_package" >&2
+            fi
+        fi
+    fi
+
+    if ((${#host_packages[@]})); then
+        step "Installing host packages"
+        sudo apt-get update
+        sudo apt-get install -y "${host_packages[@]}"
     else
-        printf 'warning: Ubuntu package docker-buildx is unavailable; continuing without it\n' >&2
+        step "Host packages already available"
     fi
-    sudo apt-get install -y "${host_packages[@]}"
 fi
 
 if ! command -v rustup >/dev/null || ! command -v cargo >/dev/null; then
@@ -215,14 +251,21 @@ if ! command -v rustup >/dev/null || ! command -v cargo >/dev/null; then
     export PATH="$CARGO_HOME/bin:$PATH"
 fi
 
-for command in cargo curl docker file git go patch python3 sqlite3 \
+for command in cargo curl file git go patch python3 sqlite3 \
     readelf rustup sha256sum; do
     command -v "$command" >/dev/null ||
         fail "missing '$command' (rerun with --install-deps where applicable)"
 done
+command -v docker >/dev/null ||
+    fail "Docker is unavailable after dependency setup; install Docker CE or a distro Docker package and rerun"
 test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm ||
     fail "/dev/kvm must exist and be readable/writable by the current user"
+if "$install_deps" && ! docker info >/dev/null 2>&1; then
+    printf 'error: --install-deps did not produce a usable Docker installation\n' >&2
+fi
 check_docker_access
+docker buildx version >/dev/null 2>&1 ||
+    fail "Docker Buildx is required; install docker-buildx-plugin for Docker CE or docker-buildx for distro Docker"
 
 step "Checking the Hyperlight fork revision"
 git -C "$root" merge-base --is-ancestor "$HYPERLIGHT_COMMIT" HEAD ||
